@@ -249,7 +249,7 @@ class MiciHomeLayout(Widget):
 
       if not release_branch:
         # 2nd line
-        self._version_commit_label.set_text(self._version_text[2])
+        self._version_commit_label.set_text(f"Gigantuar • {self._version_text[2]}")
         self._version_commit_label.set_position(version_pos.x, version_pos.y + self._date_label.font_size + 7)
         self._version_commit_label.render()
 
