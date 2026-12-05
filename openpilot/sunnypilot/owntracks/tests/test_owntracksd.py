@@ -306,6 +306,25 @@ class TestReporter(OpenpilotTestCase):
     with mock.patch.object(owntracksd.time, "time", return_value=r.gps_unix_time(BASE + 40)):
       self.assertTrue(r.clock_ok(BASE + 40))
 
+  def test_idle_when_parked_before_the_first_connection(self):
+    # offroad with nothing queued the link isn't asked to connect, so it never leaves its starting state
+    self.write_config()
+    r = self.reporter()
+    self.sm.feed(self.rows[0], BASE, started=False)
+    r.step(BASE)
+    self.assertIs(FakeLink.made[-1].wanted, False)
+    self.assertEqual(self.params.get(owntracksd.STATUS_PARAM), "idle")
+    # a real reason it couldn't connect stays visible while parked
+    FakeLink.made[-1].state = "certificate error"
+    r.step(BASE + 1)
+    self.assertEqual(self.params.get(owntracksd.STATUS_PARAM), "certificate error")
+    # driving: the link is asked to connect, and the status says so
+    FakeLink.made[-1].state = "connecting"
+    self.sm.feed(self.rows[0], BASE + 2, started=True)
+    r.step(BASE + 2)
+    self.assertIs(FakeLink.made[-1].wanted, True)
+    self.assertTrue(self.params.get(owntracksd.STATUS_PARAM).startswith("connecting"))
+
   def test_status_flags_unsafe_transport(self):
     self.write_config()
     path = os.path.join(self.dir, configuration.CONFIG_NAME)

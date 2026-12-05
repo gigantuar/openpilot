@@ -252,10 +252,12 @@ class Reporter:
       text = "waiting for the clock"
     elif self.link.connected:
       text = "connected" if pending == 0 else f"sending, {pending} queued"
+    elif not (self.started or pending) and self.link.state in (LinkState.CONNECTING, LinkState.CONNECTED, LinkState.OFFLINE):
+      # not asked to connect: parked with nothing to send. The link keeps its last state, which is
+      # "connecting" until the first connection, so it says nothing here; errors still show below.
+      text = "idle"
     elif self.link.state == LinkState.CONNECTING:
       text = "connecting"
-    elif self.link.state in (LinkState.CONNECTED, LinkState.OFFLINE) and not (self.started or pending):
-      text = "idle"
     else:
       text = self.link.state
     if pending and not self.link.connected and text != "waiting for the clock":
