@@ -443,4 +443,9 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"TorqueParamsOverrideEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TorqueParamsOverrideFriction", {PERSISTENT | BACKUP, FLOAT, "0.1"}},
     {"TorqueParamsOverrideLatAccelFactor", {PERSISTENT | BACKUP, FLOAT, "2.5"}},
+
+    // OwnTracks location reporting (broker settings live in /data/owntracks/config.toml, never here)
+    {"OwnTracksEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"OwnTracksLastReport", {CLEAR_ON_MANAGER_START, INT}},  // Unix time the broker last confirmed a report
+    {"OwnTracksStatus", {CLEAR_ON_MANAGER_START, STRING}},
 };
