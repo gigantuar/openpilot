@@ -2,6 +2,7 @@
 import raylib_nb as rl
 import select
 import sys
+import time
 
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
@@ -21,7 +22,7 @@ else:
   TEXTURE_SIZE = 140
   WRAPPED_SPACING = 10
   CENTERED_SPACING = 20
-DEGREES_PER_SECOND = 360.0  # one full rotation per second
+FRAME_DURATION_S = 0.5
 MARGIN_H = 100
 FONT_SIZE = 96
 LINE_HEIGHT = 104
@@ -35,9 +36,11 @@ def clamp(value, min_value, max_value):
 class Spinner(Widget):
   def __init__(self):
     super().__init__()
-    self._comma_texture = gui_app.texture("../../sunnypilot/selfdrive/assets/images/spinner_sunnypilot.png", TEXTURE_SIZE, TEXTURE_SIZE)
-    self._spinner_texture = gui_app.texture("images/spinner_track.png", TEXTURE_SIZE, TEXTURE_SIZE, alpha_premultiply=True)
-    self._rotation = 0.0
+    self._frames = [
+      gui_app.texture(f"../../sunnypilot/selfdrive/assets/images/spinner_cactuar_{i}.png", TEXTURE_SIZE, TEXTURE_SIZE)
+      for i in range(2)
+    ]
+    self._animation_start = time.monotonic()
     self._progress: int | None = None
     self._wrapped_lines: list[str] = []
 
@@ -62,17 +65,9 @@ class Spinner(Widget):
     y_pos = center_y + TEXTURE_SIZE / 2.0 + spacing
 
     center = rl.Vector2(rect.width / 2.0, center_y)
-    spinner_origin = rl.Vector2(TEXTURE_SIZE / 2.0, TEXTURE_SIZE / 2.0)
-    comma_position = rl.Vector2(center.x - TEXTURE_SIZE / 2.0, center.y - TEXTURE_SIZE / 2.0)
-
-    delta_time = rl.get_frame_time()
-    self._rotation = (self._rotation + DEGREES_PER_SECOND * delta_time) % 360.0
-
-    # Draw rotating spinner and static comma logo
-    rl.draw_texture_pro(self._spinner_texture, rl.Rectangle(0, 0, TEXTURE_SIZE, TEXTURE_SIZE),
-                        rl.Rectangle(center.x, center.y, TEXTURE_SIZE, TEXTURE_SIZE),
-                        spinner_origin, self._rotation, rl.WHITE)
-    rl.draw_texture_v(self._comma_texture, comma_position, rl.WHITE)
+    position = rl.Vector2(center.x - TEXTURE_SIZE / 2.0, center.y - TEXTURE_SIZE / 2.0)
+    frame = int((time.monotonic() - self._animation_start) / FRAME_DURATION_S) % len(self._frames)
+    rl.draw_texture_v(self._frames[frame], position, rl.WHITE)
 
     # Display the progress bar or text based on user input
     if self._progress is not None:
