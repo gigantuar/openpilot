@@ -65,6 +65,28 @@ class TestReportQueue(unittest.TestCase):
     q.requeue_inflight()
     self.assertEqual(numbers(q.next_unsent(10)), [1, 2])
 
+  def test_new_reports_sent_after_starts_with_nothing_to_send(self):
+    # A start that makes no report deletes the last file once it's fully confirmed, while the marker
+    # still names it. New files must still come after it, or new reports are never sent.
+    for starts_with_reports in (1, 3):
+      with self.subTest(starts_with_reports=starts_with_reports):
+        path = os.path.join(self.tmp.name, f"queue{starts_with_reports}")
+        for i in range(starts_with_reports):  # each start writes to a new file
+          q = ReportQueue(path, 10_000_000)
+          q.append(report(i))
+          q.confirm(q.next_unsent(1)[0])
+        ReportQueue(path, 10_000_000)  # parked, nothing to report: the confirmed file is deleted
+        ReportQueue(path, 10_000_000)
+        q = ReportQueue(path, 10_000_000)
+        q.append(report(10))
+        self.assertEqual(q.pending(), 1)
+        sent = q.next_unsent(10)
+        self.assertEqual(numbers(sent), [10])
+        q.confirm(sent[0])
+        self.assertEqual(q.pending(), 0)
+        q = ReportQueue(path, 10_000_000)
+        self.assertEqual(q.pending(), 0)
+
   def test_confirmed_files_deleted(self):
     with mock.patch.object(report_queue, "MAX_FILE_BYTES", 200):
       q = ReportQueue(self.path, 10_000_000)

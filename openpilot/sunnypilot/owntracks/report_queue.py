@@ -41,7 +41,10 @@ class ReportQueue:
         os.unlink(os.path.join(path, name))
     self._confirmed = self._read_marker()  # (file, offset): everything before it is confirmed
     files = self._files()
-    self._seq = int(files[-1][:-len(SUFFIX)]) + 1 if files else 1
+    # Number new files after both the last file and the one the marker names: that file may be gone
+    # (fully confirmed, then deleted), and a new file in its place would start reading at its offset.
+    numbers = [int(n[:-len(SUFFIX)]) for n in files + [self._confirmed[0]] if n[:-len(SUFFIX)].isdigit() and n.endswith(SUFFIX)]
+    self._seq = max(numbers, default=0) + 1
     self._write_name = self._new_name()  # never an existing file, so a partial last line is never extended
     self._send = self._confirmed  # where the next report to send starts
     self._inflight: list[Entry] = []  # handed out for sending, in order
