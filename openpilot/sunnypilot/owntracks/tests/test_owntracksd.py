@@ -19,7 +19,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.owntracks import config as configuration
-from openpilot.sunnypilot.owntracks import owntracksd
+from openpilot.sunnypilot.owntracks import debug_log, owntracksd
 from openpilot.sunnypilot.owntracks.geoid import Geoid
 from openpilot.sunnypilot.owntracks.report import distance_m
 from openpilot.sunnypilot.owntracks.report_queue import ReportQueue
@@ -141,6 +141,7 @@ class TestReporter(OpenpilotTestCase):
     self.rows = load_rows()
 
   def tearDown(self):
+    debug_log.configure(self.dir, False)
     self.tmp.cleanup()
 
   def write_config(self, extra: str = "") -> None:
@@ -200,6 +201,26 @@ class TestReporter(OpenpilotTestCase):
     self.assertIs(first["op_steer"], False)
     self.assertIs(first["op_acc"], False)
     self.assertEqual(first["op_set"], 0)
+
+  def test_debug_log_with_a_config_error_and_switched_off(self):
+    self.write_config()
+    path = os.path.join(self.dir, configuration.CONFIG_NAME)
+    log_path = os.path.join(self.dir, debug_log.LOG_NAME)
+    text = read_text(path).replace("debug = false", "debug = true").replace("port = 8883", 'port = "x"')
+    with open(path, "w") as f:
+      f.write(text)
+    r = self.reporter()
+    r.step(BASE)
+    assert "no usable config: config error: port" in read_text(log_path)
+    text = read_text(path).replace("debug = true", "debug = false").replace('port = "x"', "port = 8884")
+    with open(path, "w") as f:
+      f.write(text)
+    r.step(BASE + owntracksd.CONFIG_CHECK_S)
+    self.assertIsNotNone(r.cfg)
+    text = read_text(log_path)
+    assert "debug log off" in text
+    self.assertNotIn("config loaded", text)  # switched off before the good config was loaded
+    self.assertNotIn(SECRET, text)
 
   def test_timer_reports_while_stopped(self):
     self.write_config()

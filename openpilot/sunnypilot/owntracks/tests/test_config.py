@@ -50,6 +50,21 @@ class TestDefaults(unittest.TestCase):
 
 
 class TestParse(unittest.TestCase):
+  def test_debug(self):
+    self.assertFalse(c.debug_wanted(c.DEFAULT_CONFIG))
+    self.assertTrue(c.debug_wanted(configured(debug="true")))
+    c.parse_config(configured(debug="true"))
+    with self.assertRaisesRegex(c.ConfigError, "debug must be true or false"):
+      c.parse_config(configured(debug='"yes"'))
+    self.assertFalse(c.debug_wanted(configured(debug='"yes"')))
+    # read on its own, so the log also works while the rest of the file has an error
+    self.assertTrue(c.debug_wanted(configured(debug="true", port='"x"')))
+    self.assertFalse(c.debug_wanted("debug = true\n[broker\n"))  # not TOML at all
+
+  def test_unknown_top_level_setting(self):
+    with self.assertRaisesRegex(c.ConfigError, "unknown setting verbose"):
+      c.parse_config("verbose = true\n" + configured())
+
   def test_topic_and_client_id_overrides(self):
     cfg = c.parse_config(configured(topic='"owntracks/a/b"', client_id='"car1"', tid='"HP"'))
     self.assertEqual((c.publish_topic(cfg), c.client_id(cfg), cfg.tid), ("owntracks/a/b", "car1", "HP"))
