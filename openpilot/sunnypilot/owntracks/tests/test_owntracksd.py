@@ -111,8 +111,8 @@ class FakeLink:
     self.cfg = cfg
     self.connected = False
     self.state = "connecting"
-    self.publish_refused = False
     self.confirmed = collections.deque()
+    self.refused = collections.deque()
     self.wanted = None
     self.stopped = False
     FakeLink.made.append(self)
