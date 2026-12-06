@@ -16,6 +16,7 @@ import threading
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.sunnypilot.owntracks.config import Config, client_id
+from openpilot.sunnypilot.owntracks.debug_log import log
 
 # vendored paho-mqtt imports itself as "paho.mqtt", so its folder goes on the import path
 PAHO_DIR = os.path.join(BASEDIR, "openpilot", "third_party", "paho-mqtt")
@@ -43,7 +44,7 @@ class Link:
     self.cfg = cfg
     self.state = LinkState.CONNECTING
     self.confirmed: collections.deque[int] = collections.deque()  # message ids the broker confirmed; filled by paho's thread
-    self.refused: collections.deque[int] = collections.deque()  # message ids the broker refused (MQTT 5 only reports this)
+    self.refused: collections.deque[tuple[int, str]] = collections.deque()  # (message id, reason) the broker refused (MQTT 5 only)
     self._connected = threading.Event()
     self._want = threading.Event()
     self._stop = threading.Event()
@@ -60,6 +61,7 @@ class Link:
       client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=client_id(cfg), protocol=mqtt.MQTTv311,
                            clean_session=True, reconnect_on_failure=False)
     client.connect_timeout = CONNECT_TIMEOUT
+    client.enable_logger(log.getChild("paho"))  # paho's own packet log; written only while the debug log is on
     if cfg.username:
       client.username_pw_set(cfg.username, cfg.password)
     if cfg.tls:
@@ -83,9 +85,11 @@ class Link:
 
   def want(self, connected: bool) -> None:
     if connected and not self._want.is_set():
+      log.info("connection wanted")
       self._want.set()
       self._wake.set()
     elif not connected and self._want.is_set():
+      log.info("connection no longer wanted (nothing to send)")
       self._want.clear()
       self.client.disconnect()
 
@@ -113,22 +117,28 @@ class Link:
         self._wake.clear()
         continue
       self.state = LinkState.CONNECTING
+      log.info("connecting to %s:%d", self.cfg.host, self.cfg.port)
       try:
         if self.cfg.mqtt_version == "5":
           self.client.connect(self.cfg.host, self.cfg.port, self.cfg.keepalive, clean_start=True)
         else:
           self.client.connect(self.cfg.host, self.cfg.port, self.cfg.keepalive)
-      except ssl.SSLCertVerificationError:
+      except ssl.SSLCertVerificationError as e:
         self.state = LinkState.CERTIFICATE_ERROR
-      except ssl.SSLError:
+        log.info("certificate error: %s", e)
+      except ssl.SSLError as e:
         self.state = LinkState.TLS_ERROR
-      except ConnectionRefusedError:
+        log.info("TLS error: %s", e)
+      except ConnectionRefusedError as e:
         self.state = LinkState.REFUSED
-      except OSError:
+        log.info("connection refused: %s", e)
+      except OSError as e:
         self.state = LinkState.OFFLINE
+        log.info("can't connect: %s", e)
       else:
         self.client.loop_forever()  # returns when the connection ends
         self._connected.clear()
+        log.info("connection ended")
         if self.state == LinkState.CONNECTED:
           self.state = LinkState.OFFLINE
           backoff = MIN_BACKOFF
@@ -136,6 +146,8 @@ class Link:
         break
       wait = max(backoff, LOGIN_BACKOFF) if self.state == LinkState.LOGIN_REFUSED else backoff
       self._wake.clear()
+      if self._want.is_set():
+        log.info("next try in %g s", wait)
       self._stop.wait(wait)
       backoff = min(backoff * 2, MAX_BACKOFF)
 
@@ -143,14 +155,20 @@ class Link:
     if reason_code.is_failure:
       # bad user name or password, not authorized (paho maps MQTT 3.1.1's codes 4 and 5 to these too)
       self.state = LinkState.LOGIN_REFUSED if reason_code.value in (0x86, 0x87) else LinkState.REFUSED
+      log.info("broker refused the connection: %s", reason_code)
       client.disconnect()
       return
     self.state = LinkState.CONNECTED
     self._connected.set()
+    log.info("connected")
 
   def _on_disconnect(self, client, userdata, flags, reason_code, properties) -> None:
     self._connected.clear()
+    log.info("disconnected: %s", reason_code)
 
   def _on_publish(self, client, userdata, mid, reason_code, properties) -> None:
     # called while paho holds its own lock: only record it
-    (self.refused if reason_code.is_failure else self.confirmed).append(mid)
+    if reason_code.is_failure:
+      self.refused.append((mid, str(reason_code)))
+    else:
+      self.confirmed.append(mid)

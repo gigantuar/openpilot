@@ -19,6 +19,8 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.sunnypilot.owntracks import config as configuration
+from openpilot.sunnypilot.owntracks import debug_log
+from openpilot.sunnypilot.owntracks.debug_log import log
 from openpilot.sunnypilot.owntracks.geoid import Geoid
 from openpilot.sunnypilot.owntracks.mqtt_link import Link, LinkState
 from openpilot.sunnypilot.owntracks.report import CONN_MOBILE, CONN_OFFLINE, CONN_WIFI, Fix, Trigger, location_message
@@ -99,6 +101,12 @@ class Reporter:
       return
     self._config_stamp = stamp
     try:
+      with open(path) as f:
+        text = f.read()
+    except OSError:
+      text = ""
+    debug_log.configure(self.config_dir, configuration.debug_wanted(text))
+    try:
       self._set_config(configuration.load_config(self.config_dir), "")
     except configuration.NotConfigured:
       self._set_config(None, f"not configured: edit {path}")
@@ -115,7 +123,11 @@ class Reporter:
     self._refused, self._retry_at, self._retry_wait = False, 0.0, REFUSED_RETRY_S
     self.cfg, self.config_error = cfg, error
     if cfg is None:
+      log.info("no usable config: %s", error)
       return
+    log.info("config loaded: %s:%d, MQTT %s, %s, qos %d, retain %s, topic %s, every %g m or %g s, queue up to %g MB",
+             cfg.host, cfg.port, cfg.mqtt_version, "insecure TLS" if cfg.insecure else "TLS" if cfg.tls else "no TLS",
+             cfg.qos, cfg.retain, configuration.publish_topic(cfg), cfg.displacement_m, cfg.interval_s, cfg.queue_max_mb)
     max_bytes = int(cfg.queue_max_mb * 1024 * 1024)
     if self.queue is None:
       self.queue = ReportQueue(os.path.join(self.config_dir, "queue"), max_bytes)
@@ -185,23 +197,27 @@ class Reporter:
   def conn(self) -> str:
     return network_conn(str(self.sm["deviceState"].networkType)) if self.sm.recv_frame["deviceState"] else CONN_OFFLINE
 
-  def _enqueue(self, fix: Fix, timer: bool, now: float) -> None:
+  def _enqueue(self, fix: Fix, why: str, now: float) -> None:
     assert self.cfg is not None and self.queue is not None and self.trigger is not None
-    self.queue.append(location_message(fix, self.cfg.tid, self.conn(), timer, self.extras()))
+    report = location_message(fix, self.cfg.tid, self.conn(), why == "timer", self.extras())
+    self.queue.append(report)
     self.trigger.reported(now, fix.lat, fix.lon)
+    log.info("report (%s), %d queued: %s", why, self.queue.pending(), report)
 
   def update_reports(self, now: float) -> None:
     started = bool(self.sm["deviceState"].started) if self.sm.recv_frame["deviceState"] else False
     if self.cfg is None or self.trigger is None:
       self.started = started
       return
+    if started != self.started:
+      log.info("onroad" if started else "offroad")
     if started and not self.started:
       self.trigger.reset()
       self._last_fix = None
     if not started and self.started and self._last_fix is not None and now - self._last_fix_time < 10.0:
       # end of the drive: report where the car stopped
       if self.trigger.moved_since_report(self._last_fix.lat, self._last_fix.lon, PARKED_MIN_MOVE_M):
-        self._enqueue(self._last_fix, False, now)
+        self._enqueue(self._last_fix, "end of drive", now)
     self.started = started
     if not started:
       return
@@ -211,7 +227,7 @@ class Reporter:
     self._last_fix, self._last_fix_time = fix, now
     why = self.trigger.check(now, fix.lat, fix.lon)
     if why is not None:
-      self._enqueue(fix, why == "timer", now)
+      self._enqueue(fix, why, now)
 
   # --- sending
 
@@ -226,18 +242,22 @@ class Reporter:
     if link is None or queue is None or cfg is None:
       return
     while link.confirmed:
-      entry = self._sent.pop(link.confirmed.popleft(), None)
+      mid = link.confirmed.popleft()
+      entry = self._sent.pop(mid, None)
       if entry is not None:
         queue.confirm(entry)
+        log.debug("confirmed message %d, %d queued", mid, queue.pending())
         self._refused, self._retry_wait = False, REFUSED_RETRY_S
     if link.refused:
       # The broker said no (for example, the user may not publish to the topic). Keep the report and
       # those after it, and try again later, one report at a time, until one is taken or the config changes.
-      link.refused.clear()
+      while link.refused:
+        log.info("broker refused message %d: %s", *link.refused.popleft())
       queue.requeue_inflight()
       self._sent.clear()
       self._refused = True
       self._retry_at = now + self._retry_wait
+      log.info("sending paused for %g s, %d queued", self._retry_wait, queue.pending())
       self._retry_wait = min(self._retry_wait * 2, REFUSED_RETRY_MAX_S)
     link.want(self.clock_ok(now) and (self.started or queue.pending() > 0))
     if not link.connected or (self._refused and now < self._retry_at):
@@ -247,10 +267,12 @@ class Reporter:
       mid = link.publish(topic, entry.payload)
       if mid is None:
         # not taken: send everything not yet confirmed again, from the first unconfirmed report
+        log.info("connection didn't take the report; will send again from the first unconfirmed one")
         queue.requeue_inflight()
         self._sent.clear()
         break
       self._sent[mid] = entry
+      log.debug("published message %d to %s: %s", mid, topic, entry.payload)
 
   # --- status
 
@@ -290,6 +312,7 @@ class Reporter:
     if text != self._status:
       self.params.put(STATUS_PARAM, text, block=True)
       self._status = text
+      log.info("status: %s", text)
 
   def step(self, now: float) -> None:
     self.check_config(now)
@@ -303,6 +326,7 @@ class Reporter:
       self.link.stop()
       self.link = None
     self.params.put(STATUS_PARAM, "off", block=True)
+    log.info("stopped")
 
 
 def main():

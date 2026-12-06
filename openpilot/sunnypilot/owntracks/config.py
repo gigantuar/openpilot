@@ -29,6 +29,8 @@ DEFAULT_CONFIG = """\
 # Nothing is sent while host is still mqtt.example.com.
 # REQUIRED items must be set. Everything else is optional and shows its default.
 
+debug = false               # optional: true writes a troubleshooting log, debug.log in this folder (at most 4 MB)
+
 [broker]
 host = "mqtt.example.com"   # REQUIRED: your MQTT broker
 port = 8883                 # optional (1883 is usual without TLS)
@@ -113,7 +115,10 @@ _FIELDS = {
   ("queue", "max_mb"): "queue_max_mb",
 }
 _DEFAULTS = tomllib.loads(DEFAULT_CONFIG)
-assert {(s, k) for s, keys in _DEFAULTS.items() for k in keys} == set(_FIELDS)
+_TOP = {k: v for k, v in _DEFAULTS.items() if not isinstance(v, dict)}  # settings before the first [section]
+_SECTIONS = {k: v for k, v in _DEFAULTS.items() if isinstance(v, dict)}
+assert _TOP == {"debug": False}
+assert {(s, k) for s, keys in _SECTIONS.items() for k in keys} == set(_FIELDS)
 assert set(_FIELDS.values()) == {f.name for f in fields(Config)}
 
 
@@ -149,15 +154,19 @@ def parse_config(text: str) -> Config:
 
   values: dict[str, Any] = {}
   for section, keys in data.items():
-    if section not in _DEFAULTS:
-      raise ConfigError(f"unknown section [{section}]")
+    if section in _TOP:
+      if not isinstance(keys, bool):
+        raise ConfigError(f"{section} must be true or false")
+      continue
+    if section not in _SECTIONS:
+      raise ConfigError(f"unknown section [{section}]" if isinstance(keys, dict) else f"unknown setting {section}")
     if not isinstance(keys, dict):
       raise ConfigError(f"[{section}] must be a section")
     for key in keys:
-      if key not in _DEFAULTS[section]:
+      if key not in _SECTIONS[section]:
         raise ConfigError(f"unknown setting {key} in [{section}]")
   for (section, key), name in _FIELDS.items():
-    default = _DEFAULTS[section][key]
+    default = _SECTIONS[section][key]
     value = data.get(section, {}).get(key, default)
     _check_type(f"{key} in [{section}]", _TYPES[name], value)
     if _TYPES[name] is float:
@@ -211,6 +220,14 @@ def _validate(cfg: Config) -> None:
     raise ConfigError(f"unknown extras: {', '.join(unknown)} (known: {', '.join(EXTRAS)})")
   if cfg.queue_max_mb <= 0:
     raise ConfigError("max_mb must be more than 0")
+
+
+def debug_wanted(text: str) -> bool:
+  """`debug = true` in the file, read on its own so the log also works while the rest has an error."""
+  try:
+    return tomllib.loads(text).get("debug") is True
+  except tomllib.TOMLDecodeError:
+    return False
 
 
 def publish_topic(cfg: Config) -> str:

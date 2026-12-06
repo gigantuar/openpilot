@@ -17,7 +17,7 @@ from unittest import mock
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.owntracks import config as configuration
-from openpilot.sunnypilot.owntracks import mqtt_link, owntracksd
+from openpilot.sunnypilot.owntracks import debug_log, mqtt_link, owntracksd
 from openpilot.sunnypilot.owntracks.tests.fake_broker import FakeBroker, make_certificates, server_context
 from openpilot.sunnypilot.owntracks.tests.test_owntracksd import FakeSubMaster, new_reporter, queue_of
 from openpilot.sunnypilot.owntracks.tests.test_report import check_location
@@ -53,6 +53,7 @@ class TestEndToEnd(OpenpilotTestCase):
   def tearDown(self):
     if self.reporter is not None:
       self.reporter.close()
+    debug_log.configure(self.dir, False)
     for b in self.brokers:
       b.stop()
     self.tmp.cleanup()
@@ -191,6 +192,21 @@ class TestEndToEnd(OpenpilotTestCase):
     r2 = self.reporter = new_reporter(self.params, FakeSubMaster(), self.dir)
     self.run_until(lambda: r2.queue is not None and r2.queue.pending() == 0)
     self.check_delivered(b2, 3)
+
+  def test_debug_log(self):
+    b = self.broker(ssl_context=server_context(self.certs), username="username", password=PASSWORD)
+    r = self.start(b, debug="true")
+    self.send(r, 0, 2)
+    self.run_until(lambda: queue_of(r).pending() == 0)
+    self.run_until(lambda: self.status() == "idle")
+    r.close()
+    self.reporter = None
+    with open(os.path.join(self.dir, debug_log.LOG_NAME), encoding="utf-8") as f:
+      text = f.read()
+    for line in ("debug log on", "config loaded: localhost:", "connecting to localhost:", ": connected",
+                 "published message", "confirmed message", "owntracks.paho: Sending PUBLISH", "status: idle", "stopped"):
+      assert line in text, line
+    self.assertNotIn(PASSWORD, text)
 
   def test_publish_refused(self):
     # a refused report is kept, not counted as delivered, and sent again once the broker takes it
