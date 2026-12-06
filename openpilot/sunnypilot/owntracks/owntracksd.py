@@ -31,12 +31,10 @@ RAW_MAX_AGE_S = 2.0  # the raw fix (time, accuracy, altitude) counts as current 
 CLOCK_TOLERANCE_S = 10.0  # the clock must agree with GPS time this closely before connecting
 PARKED_MIN_MOVE_M = 5.0  # an end-of-drive report is sent if the car moved at least this far since the last report
 INFLIGHT = 20  # reports handed to the broker connection at once
-LAST_REPORT_WRITE_S = 30.0
 REFUSED_RETRY_S = 60.0  # after the broker refuses a report, try again after this long, doubling...
 REFUSED_RETRY_MAX_S = 600.0  # ...up to this
 
 STATUS_PARAM = "OwnTracksStatus"
-LAST_REPORT_PARAM = "OwnTracksLastReport"
 
 
 def network_conn(network_type: str) -> str:
@@ -77,8 +75,6 @@ class Reporter:
     self._gps_ref: tuple[float, float] | None = None  # (GPS Unix time, monotonic time) of the latest raw fix
     self._raw_time = 0.0
     self._status = None
-    self._last_confirm_unix = 0.0
-    self._last_report_written = 0.0
 
   # --- configuration
 
@@ -233,7 +229,6 @@ class Reporter:
       entry = self._sent.pop(link.confirmed.popleft(), None)
       if entry is not None:
         queue.confirm(entry)
-        self._last_confirm_unix = time.time()  # noqa: TID251  a Unix time, shown as an age in the UI
         self._refused, self._retry_wait = False, REFUSED_RETRY_S
     if link.refused:
       # The broker said no (for example, the user may not publish to the topic). Keep the report and
@@ -295,9 +290,6 @@ class Reporter:
     if text != self._status:
       self.params.put(STATUS_PARAM, text, block=True)
       self._status = text
-    if self._last_confirm_unix and now - self._last_report_written >= LAST_REPORT_WRITE_S:
-      self.params.put(LAST_REPORT_PARAM, int(self._last_confirm_unix), block=True)
-      self._last_report_written = now
 
   def step(self, now: float) -> None:
     self.check_config(now)

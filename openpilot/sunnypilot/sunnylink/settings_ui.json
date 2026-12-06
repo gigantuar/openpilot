@@ -1720,11 +1720,6 @@
               "key": "OwnTracksEnabled",
               "widget": "toggle",
               "title": "OwnTracks Location Reporting"
-            },
-            {
-              "key": "OwnTracksStatus",
-              "widget": "info",
-              "title": "Status"
             }
           ]
         },
