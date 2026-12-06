@@ -446,6 +446,5 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // OwnTracks location reporting (broker settings live in /data/owntracks/config.toml, never here)
     {"OwnTracksEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"OwnTracksLastReport", {CLEAR_ON_MANAGER_START, INT}},  // Unix time the broker last confirmed a report
     {"OwnTracksStatus", {CLEAR_ON_MANAGER_START, STRING}},
 };

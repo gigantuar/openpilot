@@ -11,26 +11,12 @@ from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl
 STATUS_READ_INTERVAL = 1.0  # s; the reporting process writes the status, this only reads it
 
 
-def age_text(seconds: float) -> str:
-  if seconds < 60:
-    return "just now"
-  if seconds < 3600:
-    return f"{int(seconds // 60)} min ago"
-  if seconds < 48 * 3600:
-    return f"{int(seconds // 3600)} h ago"
-  return f"{int(seconds // 86400)} days ago"
-
-
-def short_status(status: str, last_report: int | None, now: float) -> str:
-  """The toggle's second line: the status in brief, and how long ago the broker last confirmed a report."""
+def short_status(status: str) -> str:
+  """The toggle's second line: the status in brief. The full text is in OwnTracksStatus, for SSH."""
   if not status:
     return "starting"
   head, _, _ = status.partition(":")  # "not configured: edit ..." -> "not configured"
-  parts = [p.strip() for p in head.split(",")][:2]
-  text = ", ".join(parts)
-  if last_report and (parts[0] in ("connected", "idle") or parts[0].startswith("sending")):
-    text += f" · {age_text(max(0.0, now - last_report))}"
-  return text
+  return ", ".join(p.strip() for p in head.split(",")[:2])
 
 
 class OwnTracksToggle(BigParamControl):
@@ -49,7 +35,6 @@ class OwnTracksToggle(BigParamControl):
     self._next_read = now + STATUS_READ_INTERVAL
     value = ""
     if self._checked:
-      wall_now = time.time()  # noqa: TID251  the last-report time is a Unix time
-      value = short_status(self.params.get("OwnTracksStatus") or "", self.params.get("OwnTracksLastReport"), wall_now)
+      value = short_status(self.params.get("OwnTracksStatus") or "")
     if value != self.get_value():
       self.set_value(value)

@@ -112,7 +112,6 @@ class TestEndToEnd(OpenpilotTestCase):
     self.run_until(lambda: queue_of(r).pending() == 0)
     self.check_delivered(b, 5)
     self.run_until(lambda: self.status() == "idle")  # nothing left to send offroad: disconnected
-    self.assertGreater(self.params.get(owntracksd.LAST_REPORT_PARAM) or 0, 0)
     self.assertNotIn(PASSWORD, self.status())
 
   def test_mqtt5(self):
@@ -201,13 +200,11 @@ class TestEndToEnd(OpenpilotTestCase):
       self.send(r, 0, 3)
       self.run_until(lambda: "broker refused reports" in self.status())
       self.assertEqual(queue_of(r).pending(), 3)
-      self.assertIsNone(self.params.get(owntracksd.LAST_REPORT_PARAM))
       tries = len(b.received)
       self.run_until(lambda: len(b.received) > tries)  # tried again, one report at a time
       self.assertEqual(queue_of(r).pending(), 3)
       b.refuse_publish = False
       self.run_until(lambda: queue_of(r).pending() == 0, timeout=TIMEOUT + 2)
     self.run_until(lambda: "refused" not in self.status())
-    self.assertGreater(self.params.get(owntracksd.LAST_REPORT_PARAM) or 0, 0)
     accepted = [json.loads(p.payload)["tst"] - 1767225600 for p in b.received[-3:]]
     self.assertEqual(accepted, [0, 1, 2])  # in order, from the first refused report
