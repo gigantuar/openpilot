@@ -194,8 +194,20 @@ class TestEndToEnd(OpenpilotTestCase):
     self.check_delivered(b2, 3)
 
   def test_publish_refused(self):
+    # a refused report is kept, not counted as delivered, and sent again once the broker takes it
     b = self.broker(ssl_context=server_context(self.certs), username="username", password=PASSWORD, refuse_publish=True)
-    r = self.start(b, mqtt_version='"5"')
-    self.send(r, 0, 2)
-    self.run_until(lambda: queue_of(r).pending() == 0)
-    assert "broker refused reports" in self.status()
+    with mock.patch.object(owntracksd, "REFUSED_RETRY_S", 0.3):
+      r = self.start(b, mqtt_version='"5"')
+      self.send(r, 0, 3)
+      self.run_until(lambda: "broker refused reports" in self.status())
+      self.assertEqual(queue_of(r).pending(), 3)
+      self.assertIsNone(self.params.get(owntracksd.LAST_REPORT_PARAM))
+      tries = len(b.received)
+      self.run_until(lambda: len(b.received) > tries)  # tried again, one report at a time
+      self.assertEqual(queue_of(r).pending(), 3)
+      b.refuse_publish = False
+      self.run_until(lambda: queue_of(r).pending() == 0, timeout=TIMEOUT + 2)
+    self.run_until(lambda: "refused" not in self.status())
+    self.assertGreater(self.params.get(owntracksd.LAST_REPORT_PARAM) or 0, 0)
+    accepted = [json.loads(p.payload)["tst"] - 1767225600 for p in b.received[-3:]]
+    self.assertEqual(accepted, [0, 1, 2])  # in order, from the first refused report

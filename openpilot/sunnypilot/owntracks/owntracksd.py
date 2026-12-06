@@ -32,6 +32,8 @@ CLOCK_TOLERANCE_S = 10.0  # the clock must agree with GPS time this closely befo
 PARKED_MIN_MOVE_M = 5.0  # an end-of-drive report is sent if the car moved at least this far since the last report
 INFLIGHT = 20  # reports handed to the broker connection at once
 LAST_REPORT_WRITE_S = 30.0
+REFUSED_RETRY_S = 60.0  # after the broker refuses a report, try again after this long, doubling...
+REFUSED_RETRY_MAX_S = 600.0  # ...up to this
 
 STATUS_PARAM = "OwnTracksStatus"
 LAST_REPORT_PARAM = "OwnTracksLastReport"
@@ -64,6 +66,9 @@ class Reporter:
     self.queue: ReportQueue | None = None
     self.link: Link | None = None
     self._sent: dict[int, Entry] = {}  # message id -> report
+    self._refused = False  # the broker refused a report, and hasn't taken one since
+    self._retry_at = 0.0
+    self._retry_wait = REFUSED_RETRY_S
     self.trigger: Trigger | None = None
 
     self.started = False
@@ -111,6 +116,7 @@ class Reporter:
       self.link.stop()
       self.link = None
     self._sent.clear()
+    self._refused, self._retry_at, self._retry_wait = False, 0.0, REFUSED_RETRY_S
     self.cfg, self.config_error = cfg, error
     if cfg is None:
       return
@@ -228,11 +234,21 @@ class Reporter:
       if entry is not None:
         queue.confirm(entry)
         self._last_confirm_unix = time.time()  # noqa: TID251  a Unix time, shown as an age in the UI
+        self._refused, self._retry_wait = False, REFUSED_RETRY_S
+    if link.refused:
+      # The broker said no (for example, the user may not publish to the topic). Keep the report and
+      # those after it, and try again later, one report at a time, until one is taken or the config changes.
+      link.refused.clear()
+      queue.requeue_inflight()
+      self._sent.clear()
+      self._refused = True
+      self._retry_at = now + self._retry_wait
+      self._retry_wait = min(self._retry_wait * 2, REFUSED_RETRY_MAX_S)
     link.want(self.clock_ok(now) and (self.started or queue.pending() > 0))
-    if not link.connected:
+    if not link.connected or (self._refused and now < self._retry_at):
       return
     topic = configuration.publish_topic(cfg)
-    for entry in queue.next_unsent(INFLIGHT - len(self._sent)):
+    for entry in queue.next_unsent((1 if self._refused else INFLIGHT) - len(self._sent)):
       mid = link.publish(topic, entry.payload)
       if mid is None:
         # not taken: send everything not yet confirmed again, from the first unconfirmed report
@@ -264,7 +280,7 @@ class Reporter:
       text += f", {pending} queued"
     if self.started and self._last_fix is None:
       text += ", waiting for GPS"
-    if self.link.publish_refused:
+    if self._refused:
       text += ", broker refused reports"
     if self.queue.dropped:
       text += f", {self.queue.dropped} dropped (queue full)"

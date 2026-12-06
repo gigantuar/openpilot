@@ -42,8 +42,8 @@ class Link:
     """Raises ValueError, OSError or ssl.SSLError if the TLS files can't be loaded."""
     self.cfg = cfg
     self.state = LinkState.CONNECTING
-    self.publish_refused = False  # the broker refused a report (MQTT 5 only reports this)
     self.confirmed: collections.deque[int] = collections.deque()  # message ids the broker confirmed; filled by paho's thread
+    self.refused: collections.deque[int] = collections.deque()  # message ids the broker refused (MQTT 5 only reports this)
     self._connected = threading.Event()
     self._want = threading.Event()
     self._stop = threading.Event()
@@ -153,6 +153,4 @@ class Link:
 
   def _on_publish(self, client, userdata, mid, reason_code, properties) -> None:
     # called while paho holds its own lock: only record it
-    if reason_code.is_failure:
-      self.publish_refused = True
-    self.confirmed.append(mid)
+    (self.refused if reason_code.is_failure else self.confirmed).append(mid)
