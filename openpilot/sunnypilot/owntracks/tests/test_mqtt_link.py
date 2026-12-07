@@ -177,6 +177,7 @@ class TestEndToEnd(OpenpilotTestCase):
     self.run_until(lambda: "3 queued" in self.status() and not link_of(r).connected)
     b2 = self.broker(port=port, ssl_context=server_context(self.certs), username="username", password=PASSWORD)
     self.run_until(lambda: queue_of(r).pending() == 0)
+    self.assertGreater(r.catchup.completed_at, 0.)
     delivered = [json.loads(p)["tst"] for p in b.payloads() + b2.payloads()]
     self.assertEqual(list(dict.fromkeys(delivered)), [1767225600 + i for i in range(5)])
 
@@ -191,6 +192,7 @@ class TestEndToEnd(OpenpilotTestCase):
     b2 = self.broker(port=port, ssl_context=server_context(self.certs), username="username", password=PASSWORD)
     r2 = self.reporter = new_reporter(self.params, FakeSubMaster(), self.dir)
     self.run_until(lambda: r2.queue is not None and r2.queue.pending() == 0)
+    self.assertGreater(r2.catchup.completed_at, 0.)
     self.check_delivered(b2, 3)
 
   def test_debug_log(self):
@@ -216,6 +218,7 @@ class TestEndToEnd(OpenpilotTestCase):
       self.send(r, 0, 3)
       self.run_until(lambda: "broker refused reports" in self.status())
       self.assertEqual(queue_of(r).pending(), 3)
+      self.assertEqual(r.catchup.completed_at, 0.)
       tries = len(b.received)
       self.run_until(lambda: len(b.received) > tries)  # tried again, one report at a time
       self.assertEqual(queue_of(r).pending(), 3)

@@ -22,6 +22,7 @@ from openpilot.sunnypilot.owntracks import config as configuration
 from openpilot.sunnypilot.owntracks import debug_log
 from openpilot.sunnypilot.owntracks.debug_log import log
 from openpilot.sunnypilot.owntracks.geoid import Geoid
+from openpilot.sunnypilot.owntracks.catchup import Catchup
 from openpilot.sunnypilot.owntracks.mqtt_link import Link, LinkState
 from openpilot.sunnypilot.owntracks.report import CONN_MOBILE, CONN_OFFLINE, CONN_WIFI, Fix, Trigger, location_message
 from openpilot.sunnypilot.owntracks.report_queue import Entry, ReportQueue
@@ -77,6 +78,7 @@ class Reporter:
     self._gps_ref: tuple[float, float] | None = None  # (GPS Unix time, monotonic time) of the latest raw fix
     self._raw_time = 0.0
     self._status = None
+    self.catchup = Catchup()
 
   # --- configuration
 
@@ -120,6 +122,7 @@ class Reporter:
       self.link.stop()
       self.link = None
     self._sent.clear()
+    self.catchup = Catchup()
     self._refused, self._retry_at, self._retry_wait = False, 0.0, REFUSED_RETRY_S
     self.cfg, self.config_error = cfg, error
     if cfg is None:
@@ -134,6 +137,8 @@ class Reporter:
     else:
       self.queue.max_bytes = max_bytes
       self.queue.requeue_inflight()
+    if self.queue.pending():
+      self.catchup.mark_buffered()
     self.trigger = Trigger(cfg.displacement_m, cfg.interval_s)
     try:
       self.link = self._link_factory(cfg)
@@ -241,11 +246,17 @@ class Reporter:
     link, queue, cfg = self.link, self.queue, self.cfg
     if link is None or queue is None or cfg is None:
       return
+    pending = queue.pending()
+    if pending and not link.connected and (self.conn() == CONN_OFFLINE or link.state != LinkState.CONNECTING or pending > 1):
+      # A single live fix can briefly wait for the initial connection on a healthy network.
+      self.catchup.mark_buffered()
+    confirmed = False
     while link.confirmed:
       mid = link.confirmed.popleft()
       entry = self._sent.pop(mid, None)
       if entry is not None:
         queue.confirm(entry)
+        confirmed = True
         log.debug("confirmed message %d, %d queued", mid, queue.pending())
         self._refused, self._retry_wait = False, REFUSED_RETRY_S
     if link.refused:
@@ -256,9 +267,11 @@ class Reporter:
       queue.requeue_inflight()
       self._sent.clear()
       self._refused = True
+      self.catchup.mark_buffered()
       self._retry_at = now + self._retry_wait
       log.info("sending paused for %g s, %d queued", self._retry_wait, queue.pending())
       self._retry_wait = min(self._retry_wait * 2, REFUSED_RETRY_MAX_S)
+    self.catchup.update(queue.pending(), confirmed, link.connected and not self._refused, now)
     link.want(self.clock_ok(now) and (self.started or queue.pending() > 0))
     if not link.connected or (self._refused and now < self._retry_at):
       return
@@ -268,6 +281,7 @@ class Reporter:
       if mid is None:
         # not taken: send everything not yet confirmed again, from the first unconfirmed report
         log.info("connection didn't take the report; will send again from the first unconfirmed one")
+        self.catchup.mark_buffered()
         queue.requeue_inflight()
         self._sent.clear()
         break
@@ -334,11 +348,18 @@ def main():
   gps_service = get_gps_location_service(params)
   sm = messaging.SubMaster(["deviceState", "gpsLocationSP", gps_service, "carState", "carControl", "selfdriveStateSP"])
   reporter = Reporter(params, sm, gps_service)
+  pm = messaging.PubMaster(["ownTracksCatchup"])
   rk = Ratekeeper(RATE, print_delay_threshold=None)
   try:
     while True:
       sm.update(0)
       reporter.step(time.monotonic())
+      msg = messaging.new_message("ownTracksCatchup", valid=reporter.cfg is not None)
+      state = msg.ownTracksCatchup
+      state.remaining = reporter.queue.pending() if reporter.catchup.syncing and reporter.queue is not None else 0
+      state.completedAt = reporter.catchup.completed_at
+      state.acknowledged = reporter.cfg is not None and reporter.cfg.qos > 0
+      pm.send("ownTracksCatchup", msg)
       rk.keep_time()
   finally:
     reporter.close()
