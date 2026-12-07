@@ -1,0 +1,492 @@
+"""
+Copyright (c) 2021-, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+"""
+import inspect
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock, patch
+
+from openpilot.common.params import Params
+from openpilot.common.test import OpenpilotTestCase
+from openpilot.sunnypilot.rsyncbackup import archive, rsyncbackupd
+from openpilot.sunnypilot.rsyncbackup.archive import DEFAULT_CONFIG, Config, NotConfigured, ensure_files, load_config, snapshot, \
+                                                  start_transfer, transfer_command
+from openpilot.sunnypilot.rsyncbackup.notice import BackupNotice
+from openpilot.sunnypilot.rsyncbackup.rsyncbackupd import Backup
+
+
+class TestBackup(unittest.TestCase):
+  def setUp(self):
+    directory = tempfile.TemporaryDirectory()
+    self.addCleanup(directory.cleanup)
+    self.base = Path(directory.name)
+    self.root = self.base / "realdata"
+    self.root.mkdir()
+    self.cfg = Config("MyNetwork", "user@server:/backups", "/keys/id", "/keys/hosts", 22)
+    self.backup = Backup(self.root)
+    self.worker = Mock()
+    self.worker.poll.return_value = 0
+    self.worker.error.return_value = ""
+    self.start = self.enterContext(patch("openpilot.sunnypilot.rsyncbackup.rsyncbackupd.start_transfer", return_value=self.worker))
+
+  def segment(self, number, locked=False):
+    path = self.root / f"00000001--0123456789--{number}"
+    path.mkdir()
+    (path / "rlog.zst").write_bytes(b"log")
+    if locked:
+      (path / "fcamera.hevc.lock").touch()
+    return path
+
+  def sent(self) -> set[str]:
+    return {name.rpartition("--")[2] for name in self.start.call_args.args[2]}
+
+  def completed_at(self) -> float:
+    arrival = self.backup.arrival
+    assert arrival is not None
+    return arrival.completed_at
+
+  def tick(self, now, on_network=True):
+    self.backup.tick(self.cfg, on_network, now)
+
+  def test_arrival_then_later_segments(self):
+    self.segment(0)
+    recording = self.segment(1, locked=True)
+    self.tick(1)
+    self.assertEqual(self.sent(), {"0"})
+    self.assertEqual(self.backup.status, "copying, 2 left: segments of the arrival")  # including the one copying
+    self.tick(2)
+    self.assertEqual((self.backup.phase, self.backup.remaining), ("finishing", 1))
+    self.assertEqual(self.backup.status, "finishing: waiting for the last segment to close")
+    (recording / "fcamera.hevc.lock").unlink()
+    later = self.segment(2, locked=True)
+    self.tick(7)
+    self.assertEqual(self.sent(), {"1"})
+    self.assertEqual(self.backup.status, "copying, 1 left: segments of the arrival")
+    self.tick(8)
+    self.assertEqual(self.completed_at(), 8)
+    self.assertEqual(self.backup.status, "up to date")
+    (later / "fcamera.hevc.lock").unlink()
+    self.tick(40)
+    self.assertEqual(self.sent(), {"2"})
+    self.tick(41)
+    self.assertEqual(self.completed_at(), 8)  # announced once per arrival
+
+  def test_failed_transfer_retries_and_never_completes_early(self):
+    self.segment(1)
+    self.tick(1)
+    self.worker.poll.return_value = 255
+    self.tick(2)
+    self.assertEqual(self.completed_at(), 0)
+    self.assertEqual((self.backup.phase, self.backup.status), ("paused", "paused, rsync error 255"))
+    self.worker.close.assert_called()
+    self.tick(10)
+    self.assertEqual(self.start.call_count, 1)  # waits before trying again
+    self.worker.poll.return_value = 0
+    self.tick(17)
+    self.tick(18)
+    self.assertEqual(self.completed_at(), 18)
+
+  def test_a_file_the_server_refuses_does_not_hold_up_the_rest(self):
+    for number in range(3):
+      self.segment(number)
+    refused = {"1"}  # the server can't write a file of segment 1
+    runs = []
+
+    def start(cfg, root, batch, directory):
+      numbers = {name.rpartition("--")[2] for name in batch}
+      runs.append(numbers)
+      worker = Mock()
+      worker.poll.return_value = 23 if numbers & refused else 0
+      worker.error.return_value = "rsync: mkstemp failed: Permission denied (13)" if numbers & refused else ""
+      return worker
+    self.start.side_effect = start
+
+    for now in range(1, 6):
+      self.tick(now)
+    # the batch failed as a whole, so its segments were copied one by one, and only the refused one is left out
+    self.assertEqual(runs, [{"0", "1", "2"}, {"0"}, {"1"}, {"2"}])
+    self.assertEqual((self.backup.phase, self.backup.status),
+                     ("paused", "paused, 1 not taken by the server: rsync: mkstemp failed: Permission denied (13)"))
+    self.assertEqual(self.completed_at(), 0)
+
+    # later recordings are still copied, and the refused segment isn't offered again at every pass
+    self.segment(3)
+    for now in range(10, 100, 5):
+      self.tick(now)
+    self.assertEqual(runs[4:], [{"3"}])
+    self.assertEqual(self.backup.status, "paused, 1 not taken by the server: rsync: mkstemp failed: Permission denied (13)")
+
+    # it is offered again ten minutes later, and once the server takes it the arrival is complete
+    refused.clear()
+    self.tick(4 + rsyncbackupd.SET_ASIDE_RETRY)
+    self.assertEqual(runs[5:], [{"1"}])
+    self.tick(5 + rsyncbackupd.SET_ASIDE_RETRY)
+    self.assertEqual(self.completed_at(), 5 + rsyncbackupd.SET_ASIDE_RETRY)
+    self.assertEqual(self.backup.status, "up to date")
+
+  def test_a_refused_segment_that_changes_or_goes_is_no_longer_set_aside(self):
+    kept, removed = self.segment(0), self.segment(1)
+    self.worker.poll.return_value = 23
+    for now in range(1, 5):
+      self.tick(now)
+    self.assertEqual(self.backup.status, "paused, 2 not taken by the server")
+    self.worker.poll.return_value = 0
+    shutil.rmtree(removed)
+    (kept / "qlog.zst").write_bytes(b"more")
+    self.tick(10)
+    self.assertEqual(self.sent(), {"0"})  # offered again at once, as it isn't the same any more
+    self.tick(11)
+    self.assertEqual(self.backup.status, "paused, files removed: deleted on the device before they were copied")
+
+  def test_segment_removed_before_copying_prevents_completion(self):
+    recording = self.segment(1, locked=True)
+    self.tick(1)
+    shutil.rmtree(recording)
+    self.tick(6)
+    self.assertEqual(self.backup.status, "paused, files removed: deleted on the device before they were copied")
+    self.assertEqual(self.completed_at(), 0)
+
+  def test_file_removed_during_a_failed_pass(self):
+    folder = self.root / "boot"
+    folder.mkdir()
+    lost = folder / "older.zst"
+    lost.touch()
+    (folder / "newer.zst").touch()
+    self.tick(1)
+    lost.unlink()
+    self.worker.poll.return_value = 24
+    self.tick(2)
+    self.worker.poll.return_value = 0
+    self.tick(17)
+    self.tick(18)
+    self.assertEqual(self.backup.status, "paused, files removed: deleted on the device before they were copied")
+    self.assertEqual(self.completed_at(), 0)
+
+  def test_leaving_the_network_stops_and_keeps_the_arrival_for_a_minute(self):
+    self.segment(1)
+    self.tick(1, on_network=False)
+    self.start.assert_not_called()
+    self.assertEqual(self.backup.status, "waiting for Wi-Fi: MyNetwork")
+    self.tick(2)
+    with patch("openpilot.sunnypilot.rsyncbackup.rsyncbackupd.stop_transfer") as stop:
+      self.tick(3, on_network=False)
+      stop.assert_called_once_with(self.worker)
+    self.assertEqual((self.backup.phase, self.backup.status), ("paused", "paused, Wi-Fi lost"))
+    self.segment(2, locked=True)  # recorded after arrival: not part of it
+    self.tick(8)
+    self.tick(9)
+    self.assertEqual(self.completed_at(), 9)
+    self.tick(10, on_network=False)
+    self.tick(71, on_network=False)
+    self.assertIsNone(self.backup.arrival)
+
+  def test_rsync_message_in_the_status(self):
+    self.segment(1)
+    self.tick(1)
+    self.worker.poll.return_value = 12
+    self.worker.error.return_value = "rrsync error: option -s has been disabled on this server."
+    self.tick(2)
+    self.assertEqual(self.backup.status, "paused, rsync error 12: rrsync error: option -s has been disabled on this server.")
+
+  def test_rsync_missing(self):
+    self.segment(1)
+    self.start.side_effect = FileNotFoundError
+    self.tick(1)
+    self.assertEqual(self.backup.status, "paused, rsync or file error: couldn't start rsync or read a file")
+
+
+class TestConfig(unittest.TestCase):
+  def setUp(self):
+    directory = tempfile.TemporaryDirectory()
+    self.addCleanup(directory.cleanup)
+    self.folder = Path(directory.name) / "rsyncbackup"
+    self.path = self.folder / "config.toml"
+
+  def test_files_created_private_and_not_configured(self):
+    with self.assertRaises(NotConfigured):
+      load_config(self.folder)  # nothing yet
+    self.assertTrue(ensure_files(self.folder))
+    for name in ("config.toml", "config.example.toml"):
+      self.assertEqual((self.folder / name).stat().st_mode & 0o777, 0o600)
+      self.assertEqual((self.folder / name).read_text(), DEFAULT_CONFIG)
+    self.assertEqual(self.folder.stat().st_mode & 0o777, 0o700)
+    with self.assertRaises(NotConfigured):
+      load_config(self.folder)  # the template copies nothing
+
+  def test_existing_config_kept_and_example_refreshed(self):
+    self.folder.mkdir()
+    self.path.write_text('wifi_network = "MyNetwork"\n')
+    (self.folder / "config.example.toml").write_text("old")
+    self.assertFalse(ensure_files(self.folder))
+    self.assertEqual(self.path.read_text(), 'wifi_network = "MyNetwork"\n')
+    self.assertEqual((self.folder / "config.example.toml").read_text(), DEFAULT_CONFIG)
+
+  def write_keys(self) -> tuple[Path, Path]:
+    self.folder.mkdir(exist_ok=True)
+    key, hosts = self.folder / "id", self.folder / "hosts"
+    key.touch()
+    hosts.touch()
+    return key, hosts
+
+  def test_optional_settings_default(self):
+    self.write_keys()
+    self.path.write_text('wifi_network = "MyNetwork"\ndestination = "user@server:/backups"\n')
+    with patch.dict(archive.DEFAULTS, identity_file=str(self.folder / "id"), known_hosts=str(self.folder / "hosts")):
+      cfg = load_config(self.folder)
+    self.assertEqual((cfg.port, cfg.identity_file), (22, str(self.folder / "id")))
+
+  def test_mistakes(self):
+    key, hosts = self.write_keys()
+    base = f'wifi_network="MyNetwork"\nidentity_file="{key}"\nknown_hosts="{hosts}"\n'
+    for text in (base + 'destination="user@server.local:/backups/comma/"',  # the placeholder
+                 base + 'destination="/local"',
+                 base + 'destination="-option:/dir"',
+                 base + 'destination="host::module"',
+                 base + 'destination="user@server:/backups"\nport=0',
+                 base + 'destination="user@server:/backups"\nextra=1',
+                 base.replace(str(key), "/missing") + 'destination="user@server:/backups"',
+                 "not toml ="):
+      self.path.write_text(text)
+      with self.assertRaises(ValueError, msg=text) as raised:
+        load_config(self.folder)
+      self.assertNotIsInstance(raised.exception, NotConfigured)
+    self.path.write_text(base + 'destination="user@server:/path with spaces/"')
+    self.assertEqual(load_config(self.folder).wifi_network, "MyNetwork")
+
+  def test_key_paths_ssh_would_read_otherwise(self):
+    """Quotes, escapes, %-tokens and ${variables} mean something in the SSH config file the paths are written into"""
+    _, hosts = self.write_keys()
+    for name in ('id"x', "id\\x", "id%d", "id${HOME}", "id\tx", "id\nProxyCommand x"):
+      key = self.folder / name
+      key.touch()
+      for setting in (f"identity_file = {json.dumps(str(key))}", f"known_hosts = {json.dumps(str(key))}"):
+        self.path.write_text(f'wifi_network="MyNetwork"\ndestination="user@server:/backups"\n{setting}\n')
+        with patch.dict(archive.DEFAULTS, identity_file=str(hosts), known_hosts=str(hosts)), \
+             self.assertRaisesRegex(ValueError, "SSH key or known_hosts path", msg=setting):
+          load_config(self.folder)
+    key = self.folder / "my key+1,a=b@c.d-e"
+    key.touch()
+    self.path.write_text(f'wifi_network="MyNetwork"\ndestination="user@server:/backups"\nidentity_file="{key}"\nknown_hosts="{hosts}"\n')
+    self.assertEqual(load_config(self.folder).identity_file, str(key))
+
+
+class TestTransfer(unittest.TestCase):
+  def test_command(self):
+    cfg = Config("MyNetwork", "backupuser@host.example.org:/backups", "/keys/id", "/keys/hosts", 2222)
+    with patch.object(archive.shutil, "which", return_value="/usr/bin/ionice"):
+      cmd = transfer_command(cfg, Path("/data/media/0/realdata"), Path("/data/rsyncbackup/ssh_config"))
+    self.assertEqual(cmd[:3], ["ionice", "-c3", "rsync"])  # idle disk priority
+    self.assertEqual(cmd[cmd.index("-e") + 1], "ssh -F /data/rsyncbackup/ssh_config")
+    self.assertEqual(cmd[-2:], ["/data/media/0/realdata/", "backup:/backups"])
+    # drive logs record the command lines of running programs: neither the server nor the user is on this one
+    self.assertNotRegex(" ".join(cmd), "backupuser|example")
+    with patch.object(archive.shutil, "which", return_value=None):
+      self.assertEqual(transfer_command(cfg, Path("/r"), Path("/c"))[0], "rsync")
+
+  @unittest.skipUnless(shutil.which("ssh"), "requires ssh")
+  def test_ssh_config_as_ssh_reads_it(self):
+    """ssh -G prints the settings ssh would connect with, read from the file alone, without connecting"""
+    with tempfile.TemporaryDirectory() as tmp:
+      path = Path(tmp) / "ssh_config"
+      for destination, host, user in (("backupuser@host.example.org:/backups", "host.example.org", "backupuser"),
+                                       ("[fd00::1]:/", "fd00::1", None)):
+        cfg = Config("MyNetwork", destination, "/keys/my id", "/keys/known hosts", 2222)
+        archive._write_private(path, archive.ssh_config(cfg))
+        out = subprocess.run(["ssh", "-G", "-F", str(path), archive.SSH_HOST], capture_output=True, text=True, check=True).stdout
+        settings = dict(line.split(" ", 1) for line in out.splitlines())
+        expected = {"hostname": host, "port": "2222", "identityfile": "/keys/my id", "identitiesonly": "yes",
+                    "userknownhostsfile": "/keys/known hosts", "globalknownhostsfile": "/dev/null",
+                    "stricthostkeychecking": "true", "batchmode": "yes", "bindinterface": "wlan0", "connecttimeout": "8",
+                    "serveraliveinterval": "10", "serveralivecountmax": "2"}
+        self.assertEqual({k: settings.get(k) for k in expected}, expected, destination)
+        if user:
+          self.assertEqual(settings["user"], user)
+        else:
+          self.assertNotIn("User ", archive.ssh_config(cfg))  # ssh uses the device's own user name, as before
+
+  @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+  def test_real_rsync_over_a_local_stand_in_for_ssh(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      base = Path(tmp)
+      root, dst = base / "source", base / "backup with spaces"
+      root.mkdir()
+      dst.mkdir()
+      folder = root / "boot"
+      folder.mkdir()
+      src = folder / "log with spaces"
+      src.write_bytes(b"hello")
+      recording = root / "00000001--0123456789--0"
+      recording.mkdir()
+      (recording / "rlog.lock").touch()
+      (recording / "rlog.zst").write_bytes(b"partial")
+      # stands in for ssh only: both ends still run rsync. Like ssh, it joins the command into one line for the server's shell.
+      # It keeps the arguments rsync gave it, which drive logs would record
+      ssh = base / "ssh"
+      ssh.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{base}/ssh_args"\n' +
+                     'while [ "$1" != rsync ]; do shift || exit 1; done\nexec sh -c "$*"\n')
+      ssh.chmod(0o700)
+      cfg = Config("MyNetwork", f"backupuser@host.example.org:{dst}/", "/keys/id", "/keys/hosts", 22)
+      with patch.dict(os.environ, PATH=f"{base}:{os.environ['PATH']}"):
+        def sync():
+          batch = {n: g for n, g in snapshot(root).items() if g is not None}
+          self.assertEqual(start_transfer(cfg, root, batch, base).wait(timeout=10), 0)
+        sync()
+        args = (base / "ssh_args").read_text().splitlines()
+        self.assertEqual(args[:4], ["-F", str(base / "ssh_config"), "backup", "rsync"])  # no user, no server
+        self.assertNotRegex("\n".join(args), "backupuser|example")
+        self.assertEqual((base / "ssh_config").stat().st_mode & 0o777, 0o600)  # ssh refuses a file others can write
+        copy = dst / "boot" / src.name
+        self.assertEqual(copy.read_bytes(), b"hello")
+        self.assertFalse((dst / recording.name).exists())  # still recording
+        inode = copy.stat().st_ino
+        sync()
+        self.assertEqual(copy.stat().st_ino, inode)  # unchanged files aren't copied again
+        src.unlink()
+        sync()
+        self.assertTrue(copy.is_file())  # never deletes on the server
+
+
+  @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+  def test_failure_keeps_the_line_that_says_why(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      base = Path(tmp)
+      (base / "source" / "boot").mkdir(parents=True)
+      (base / "source" / "boot" / "log").write_bytes(b"hello")
+      ssh = base / "ssh"  # fails as ssh does with an unknown host key
+      ssh.write_text('#!/bin/sh\necho "Host key verification failed." >&2\nexit 255\n')
+      ssh.chmod(0o700)
+      cfg = Config("MyNetwork", "server:/backups", "/keys/id", "/keys/hosts", 22)
+      with patch.dict(os.environ, PATH=f"{base}:{os.environ['PATH']}"):
+        transfer = start_transfer(cfg, base / "source", {n: g for n, g in snapshot(base / "source").items() if g is not None}, base)
+        # ssh's 255, passed on by rsync; or 12, a protocol error, when the stand-in has ended before rsync reads from it.
+        # The backup pauses alike on both, with the same message
+        assert transfer.wait(timeout=10) in (12, 255)
+      # rsync adds "connection unexpectedly closed" and "rsync error: ... (code 255)" after it
+      self.assertEqual(transfer.error(), "Host key verification failed.")
+      transfer.close()
+
+  @unittest.skipUnless(shutil.which("rsync") and shutil.which("rrsync"), "requires rsync and rrsync")
+  def test_through_rrsync_write_only(self):
+    """The server setup the README recommends: the key limited to rrsync -wo -no-del, which refuses some options."""
+    with tempfile.TemporaryDirectory() as tmp:
+      base = Path(tmp)
+      root, dst = base / "source", base / "backup with spaces"
+      (root / "00000001--0123456789--0").mkdir(parents=True)
+      (root / "00000001--0123456789--0" / "rlog.zst").write_bytes(b"log")
+      dst.mkdir()
+      # rrsync runs the rsync it names, which some installs (Homebrew's) set to a system rsync that isn't rsync.org's
+      rrsync = base / "rrsync"
+      rrsync.write_text(re.sub(r"^RSYNC = .*$", f"RSYNC = {shutil.which('rsync')!r}", Path(str(shutil.which("rrsync"))).read_text(), flags=re.M))
+      rrsync.chmod(0o700)
+      # stands in for ssh and the server's authorized_keys line: the command goes to rrsync, as sshd does
+      ssh = base / "ssh"
+      ssh.write_text('#!/bin/sh\nwhile [ "$1" != rsync ]; do shift || exit 1; done\n' +
+                     f'SSH_ORIGINAL_COMMAND="$*" exec "{rrsync}" -wo -no-del "{dst}"\n')
+      ssh.chmod(0o700)
+      cfg = Config("MyNetwork", "server:/", "/keys/id", "/keys/hosts", 22)
+      with patch.dict(os.environ, PATH=f"{base}:{os.environ['PATH']}"):
+        batch = {n: g for n, g in snapshot(root).items() if g is not None}
+        self.assertEqual(start_transfer(cfg, root, batch, base).wait(timeout=10), 0)
+      self.assertEqual((dst / "00000001--0123456789--0" / "rlog.zst").read_bytes(), b"log")
+
+
+class OnePass:
+  """Stands in for the process's stop event: lets the loop run once."""
+  def __init__(self):
+    self.passes = 0
+
+  def is_set(self):
+    return self.passes > 0
+
+  def wait(self, timeout):
+    self.passes += 1
+
+  def set(self):
+    pass
+
+
+class TestProcess(OpenpilotTestCase):
+  def run_once(self, config_dir: Path, wifi: dict) -> tuple[list[str], Any]:
+    """The statuses saved as a param, and the last message published."""
+    statuses, sent = [], []
+    real_put = Params.put
+    def put(params, key, value, *args, **kwargs):
+      if key == "RsyncBackupStatus":
+        statuses.append(value)
+      return real_put(params, key, value, *args, **kwargs)
+    pm = Mock()
+    pm.send.side_effect = lambda service, msg: sent.append(msg.as_reader())
+    with patch.object(rsyncbackupd, "CONFIG_DIR", config_dir), \
+         patch.object(rsyncbackupd.threading, "Event", OnePass), \
+         patch.object(rsyncbackupd.signal, "signal"), patch.object(rsyncbackupd.os, "nice"), \
+         patch("openpilot.common.hardware.comma.hardware.wpa_supplicant_cmd", return_value=wifi), \
+         patch("openpilot.cereal.messaging.PubMaster", return_value=pm), \
+         patch.object(Params, "put", put):
+      rsyncbackupd.main()
+    self.assertIsNone(Params().get("RsyncBackupStatus"))  # removed on exit
+    self.assertFalse((config_dir / "status").exists())
+    return statuses, sent[-1].rsyncBackupState
+
+  def test_not_configured(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      statuses, state = self.run_once(Path(tmp) / "rsyncbackup", {})
+    self.assertEqual(statuses, ["not configured"])
+    self.assertEqual(str(state.phase), "idle")
+
+  def test_configured_away_from_the_network(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      folder = Path(tmp) / "rsyncbackup"
+      folder.mkdir()
+      (folder / "id").touch()
+      (folder / "hosts").touch()
+      (folder / "config.toml").write_text('wifi_network="MyNetwork"\ndestination="user@server:/backups"\n' +
+                                          f'identity_file="{folder / "id"}"\nknown_hosts="{folder / "hosts"}"\nport=22\n')
+      with patch.object(rsyncbackupd, "save_status", wraps=rsyncbackupd.save_status) as save:
+        statuses, _ = self.run_once(folder, {"wpa_state": "COMPLETED", "ssid": "OtherNetwork"})
+    self.assertEqual([call.args[1] for call in save.call_args_list], ["waiting for Wi-Fi: MyNetwork", None])
+    self.assertEqual(statuses, ["waiting for Wi-Fi"])  # params are saved in every drive's logs: no network or server names
+
+  def test_status_is_kept_out_of_drive_logs(self):
+    keys = Path(inspect.getfile(Params)).with_name("params_keys.h").read_text()
+    self.assertRegex(keys, r'\{"RsyncBackupStatus", \{[^}]*\bDONT_LOG\b')  # loggerd leaves such a value out of its logs
+
+  def test_full_status_file(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      folder = Path(tmp)
+      archive.save_status(folder, "paused, rsync error 255: ssh: connect to host server port 22: Connection refused")
+      self.assertEqual((folder / "status").read_text(), "paused, rsync error 255: ssh: connect to host server port 22: Connection refused\n")
+      self.assertEqual((folder / "status").stat().st_mode & 0o777, 0o600)
+      archive.save_status(folder, None)
+      self.assertEqual(os.listdir(folder), [])
+      archive.save_status(folder / "missing", "up to date")  # a folder that can't be written isn't an error
+
+
+class TestNotice(unittest.TestCase):
+  def test_progress(self):
+    n = BackupNotice()
+    self.assertEqual(n.text("copying", 4, 0, 1), "Backing up drive • 4 left")
+    self.assertEqual(n.text("copying", 0, 0, 1), "Backing up drive")
+    self.assertEqual(n.text("finishing", 1, 0, 5), "Backup waiting for the last segment")
+    self.assertEqual(n.text("paused", 0, 0, 6), "Backup paused")
+    self.assertEqual(n.text("idle", 0, 0, 6), "")
+
+  def test_completion_shows_for_five_seconds_from_when_it_can_be_seen(self):
+    n = BackupNotice()
+    self.assertEqual(n.text("idle", 0, 9, 30), "Drive backed up through arrival")
+    self.assertEqual(n.text("idle", 0, 9, 34.9), "Drive backed up through arrival")
+    self.assertEqual(n.text("idle", 0, 9, 35), "")
+    self.assertEqual(BackupNotice().text("idle", 0, 9, 70), "")  # too old to announce
+
+
+if __name__ == "__main__":
+  unittest.main()

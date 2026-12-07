@@ -80,6 +80,10 @@ class TestParkedNotices(unittest.TestCase):
     self.now.return_value = 125.
     self.assertEqual(self.shown(5.), [])
 
+  def test_backup_notice_above_owntracks(self):
+    self.services.messages["rsyncBackupState"] = SimpleNamespace(phase="copying", remainingSegments=37, completedAt=0.)
+    self.assertEqual(self.shown(), ["OwnTracks syncing • 4 left", "Backing up drive • 37 left"])
+
   def test_second_line_only_when_needed(self):
     one_line, two_lines = parked_notices.BANNER_HEIGHT, parked_notices.BANNER_HEIGHT + parked_notices.LINE_HEIGHT
     for text, lines in [

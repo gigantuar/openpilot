@@ -15,6 +15,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.owntracks.catchup import CatchupNotice
+from openpilot.sunnypilot.rsyncbackup.notice import BackupNotice
 from openpilot.system.ui.lib.application import FontWeight, TextAlignment, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets.label import gui_label
@@ -50,8 +51,9 @@ def split(text: str, width: float) -> list[str]:
 
 class ParkedNotices:
   def __init__(self):
-    self._sm = messaging.SubMaster(["ownTracksCatchup"])
+    self._sm = messaging.SubMaster(["ownTracksCatchup", "rsyncBackupState"])
     self._owntracks = CatchupNotice()
+    self._backup = BackupNotice()
 
   def texts(self, now: float) -> list[str]:
     """Each service's notice, if it has one; the first is drawn lowest."""
@@ -59,6 +61,9 @@ class ParkedNotices:
     if self._sm.all_checks(["ownTracksCatchup"]):
       state = self._sm["ownTracksCatchup"]
       texts.append(self._owntracks.text(state.remaining, state.completedAt, state.acknowledged, now))
+    if self._sm.all_checks(["rsyncBackupState"]):
+      backup = self._sm["rsyncBackupState"]
+      texts.append(self._backup.text(str(backup.phase), backup.remainingSegments, backup.completedAt, now))
     return [t for t in texts if t]
 
   def render(self, area: rl.Rectangle, alert_showing: bool):

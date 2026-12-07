@@ -110,6 +110,9 @@ def uploader_ready(started: bool, params: Params, CP: car.CarParams) -> bool:
 def owntracks(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("OwnTracksEnabled")
 
+def rsync_backup(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return params.get_bool("RsyncBackupEnabled")
+
 def or_(*fns):
   return lambda *args: operator.or_(*(fn(*args) for fn in fns))
 
@@ -192,6 +195,9 @@ procs += [
 
   # OwnTracks location reporting
   PythonProcess("owntracksd", "openpilot.sunnypilot.owntracks.owntracksd", owntracks),
+
+  # rsync backup
+  PythonProcess("rsyncbackupd", "openpilot.sunnypilot.rsyncbackup.rsyncbackupd", rsync_backup),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
 ]
