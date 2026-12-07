@@ -97,6 +97,9 @@ _services: dict[str, tuple] = {
   "modelDataV2SP": (True, 20., 10, QueueSize.BIG),
   "gpsLocationSP": (True, 20., 20),
 
+  # this fork
+  "ownTracksCatchup": (False, 4.),
+
   # debug
   "uiDebug": (True, 0., 1),
   "testJoystick": (True, 0.),
