@@ -1,0 +1,287 @@
+"""
+Copyright (c) 2021-, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+rsync backup's settings, what to copy, and the copy itself. A group is a top-level file or folder in
+the log folder: a segment, or the boot and crash folders.
+"""
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+CONFIG_DIR = Path("/data/rsyncbackup")
+CONFIG_NAME = "config.toml"
+EXAMPLE_NAME = "config.example.toml"
+STATUS_NAME = "status"
+SSH_CONFIG_NAME = "ssh_config"
+# The server's only name on rsync's and ssh's command lines, which drive logs record with every running program: its
+# address and the SSH user are in SSH_CONFIG_NAME
+SSH_HOST = "backup"
+PLACEHOLDER_DESTINATION = "user@server.local:/backups/comma/"
+DEFAULTS = {"identity_file": "/data/rsyncbackup/id_ed25519", "known_hosts": "/data/rsyncbackup/known_hosts", "port": 22}
+
+DEFAULT_CONFIG = f"""\
+# rsync backup
+# This file was created because none existed. Edit it over SSH; changes apply within five seconds.
+# Nothing is copied while wifi_network is empty.
+# REQUIRED items must be set. Everything else is optional and shows its default.
+# Setting up the key and the server: README.md in openpilot/sunnypilot/rsyncbackup, under /data/openpilot.
+
+wifi_network = ""                                     # REQUIRED: the Wi-Fi network's name (SSID); copies only while on it
+destination = "{PLACEHOLDER_DESTINATION}"     # REQUIRED: SSH user, server and absolute folder
+identity_file = "{DEFAULTS['identity_file']}"        # optional: the device's SSH key, no passphrase, mode 600
+known_hosts = "{DEFAULTS['known_hosts']}"         # optional: the server's host key
+port = {DEFAULTS['port']}                                             # optional: the server's SSH port
+"""
+BATCH_GROUPS = 32  # groups per rsync run: one SSH connection each
+DESTINATION = re.compile(r"(?:(?P<user>[\w.][\w.-]*)@)?(?P<host>[\w][\w.-]*|\[[0-9a-fA-F:]+\]):(?P<folder>/[^\x00\r\n]*)")
+# written into the SSH config file as they are: nothing ssh would read as a quote, an escape, a token or a variable
+SSH_PATH = re.compile(r"/[\w./ +,=@-]*")
+
+
+class NotConfigured(ValueError):
+  pass
+
+
+@dataclass(frozen=True)
+class Config:
+  wifi_network: str
+  destination: str
+  identity_file: str
+  known_hosts: str
+  port: int
+
+
+def _write_private(path: Path, text: str):
+  with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False) as f:
+    os.fchmod(f.fileno(), 0o600)
+    f.write(text)
+  os.replace(f.name, path)
+
+
+def ensure_files(directory: Path) -> bool:
+  """Creates the folder, the config if it's missing, and a fresh example. An existing config is never touched.
+  Returns True if the config was created."""
+  directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+  _write_private(directory / EXAMPLE_NAME, DEFAULT_CONFIG)
+  try:
+    fd = os.open(directory / CONFIG_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+  except FileExistsError:
+    return False
+  with os.fdopen(fd, "w") as f:
+    f.write(DEFAULT_CONFIG)
+  return True
+
+
+def save_status(directory: Path, status: str | None):
+  """The full status, for SSH. It can name the network and the server, so it's kept here and not in a param:
+  params are saved in every drive's logs."""
+  try:
+    if status is None:
+      (directory / STATUS_NAME).unlink(missing_ok=True)
+    else:
+      _write_private(directory / STATUS_NAME, status + "\n")
+  except OSError:
+    pass
+
+
+def load_config(directory: Path) -> Config:
+  """Raises NotConfigured until the file is filled in, ValueError for a mistake."""
+  path = directory / CONFIG_NAME
+  if not path.exists():
+    raise NotConfigured(f"turn rsync backup off and on to create {path}")
+  with path.open("rb") as f:
+    data = tomllib.load(f)
+  unknown = set(data) - set(Config.__dataclass_fields__)
+  if unknown:
+    raise ValueError(f"unknown setting {sorted(unknown)[0]}")
+  settings: dict[str, Any] = {**DEFAULTS, "wifi_network": "", "destination": "", **data}
+  cfg = Config(**settings)
+  if cfg.wifi_network == "":
+    raise NotConfigured(f"edit {path}")
+  if not isinstance(cfg.wifi_network, str):
+    raise ValueError("set wifi_network")
+  if cfg.destination == PLACEHOLDER_DESTINATION:
+    raise ValueError("set destination")
+  if not isinstance(cfg.destination, str) or not DESTINATION.fullmatch(cfg.destination):
+    raise ValueError("set destination to an SSH host and absolute folder")
+  if type(cfg.port) is not int or not 1 <= cfg.port <= 65535:
+    raise ValueError("port must be 1-65535")
+  if not all(isinstance(p, str) and Path(p).is_absolute() and Path(p).is_file() for p in (cfg.identity_file, cfg.known_hosts)):
+    raise ValueError("SSH key or known_hosts file missing")
+  if not all(SSH_PATH.fullmatch(p) for p in (cfg.identity_file, cfg.known_hosts)):
+    raise ValueError("SSH key or known_hosts path: use letters, digits, spaces and . _ - / + , = @ only")
+  return cfg
+
+
+# Relative name, modification time, size and mode of each file. None: the group is being recorded (it holds a lock).
+Group = tuple[tuple[str, int, int, int], ...]
+Snapshot = dict[str, Group | None]
+
+
+def snapshot(root: Path) -> Snapshot:
+  """Every lock is live: locks left by a power cut are cleared at start-up, before recording starts."""
+  result: Snapshot = {}
+  for top in root.iterdir():
+    files = []
+    todo = [top]
+    while todo:
+      path = todo.pop()
+      st = path.lstat()
+      files.append((str(path.relative_to(root)), st.st_mtime_ns, st.st_size, st.st_mode))
+      if stat.S_ISDIR(st.st_mode):
+        children = list(path.iterdir())
+        if any(p.name.endswith(".lock") for p in children):
+          result[top.name] = None
+          break
+        todo.extend(children)
+    else:
+      result[top.name] = tuple(sorted(files))
+  return result
+
+
+class Arrival:
+  """Everything on the device when it reached the network, including the segment still recording."""
+  def __init__(self, first: Snapshot):
+    self.required = set(first)
+    self.awaiting_close = {name for name, group in first.items() if group is None}
+    self.required_files = {path for group in first.values() if group is not None for path, *_ in group}
+    self.copied: dict[str, Group] = {}
+    self.completed_at = 0.0
+
+  def outstanding(self, now: Snapshot) -> set[str]:
+    for name in tuple(self.awaiting_close):
+      group = now.get(name)
+      if group is not None:
+        self.required_files.update(path for path, *_ in group)
+        self.awaiting_close.remove(name)
+    missing = {path.partition("/")[0] for path in self.required_files}
+    return missing | {name for name in self.required if name not in self.copied or
+                      (name in now and self.copied[name] != now[name])}
+
+  def record_success(self, batch: dict[str, Group]):
+    self.copied.update(batch)
+    for group in batch.values():
+      self.required_files.difference_update(path for path, *_ in group)
+
+  def batches(self, now: Snapshot, set_aside: dict[str, Group]):
+    eligible = [(n, g) for n, g in now.items() if g is not None and self.copied.get(n) != g and set_aside.get(n) != g]
+    # the drive that just arrived first, so its notice doesn't wait for later recordings
+    if not self.completed_at:
+      arrival_groups = [item for item in eligible if item[0] in self.required]
+      if arrival_groups:
+        eligible = arrival_groups
+    eligible.sort(key=lambda item: item[0])
+    for pos in range(0, len(eligible), BATCH_GROUPS):
+      yield dict(eligible[pos:pos + BATCH_GROUPS])
+
+
+def ssh_config(cfg: Config) -> str:
+  """Everything ssh needs, in a file that replaces ~/.ssh/config and /etc/ssh/ssh_config: the server's address and
+  the SSH user stay off the command lines. Host keys are still looked up by the server's real name or address."""
+  match = DESTINATION.fullmatch(cfg.destination)
+  assert match is not None, "checked by load_config"
+  user = [f"  User {match['user']}"] if match["user"] else []  # none: the device's own user name, as on a command line
+  return "\n".join([
+    "# Written by rsync backup from config.toml before each copy; edit that file instead.",
+    f"Host {SSH_HOST}",
+    f"  HostName {match['host'].strip('[]')}",
+    *user,
+    f"  Port {cfg.port}",
+    f'  IdentityFile "{cfg.identity_file}"',
+    "  IdentitiesOnly yes",
+    f'  UserKnownHostsFile "{cfg.known_hosts}"',
+    "  GlobalKnownHostsFile /dev/null",
+    "  StrictHostKeyChecking yes",
+    "  BatchMode yes",
+    "  BindInterface wlan0",
+    "  ConnectTimeout 8",
+    "  ServerAliveInterval 10",
+    "  ServerAliveCountMax 2",
+  ]) + "\n"
+
+
+def destination(cfg: Config) -> str:
+  """The destination as rsync is given it: the folder on the server, reached by its name in the SSH config file"""
+  match = DESTINATION.fullmatch(cfg.destination)
+  assert match is not None, "checked by load_config"
+  return f"{SSH_HOST}:{match['folder']}"
+
+
+def transfer_command(cfg: Config, root: Path, ssh_config_path: Path) -> list[str]:
+  ssh = ["ssh", "-F", str(ssh_config_path)]
+  # only the files listed (--files-from doesn't recurse), so a segment that starts recording meanwhile isn't copied half-written.
+  # rrsync, which limits the key on the server, refuses two options, and neither is needed:
+  # - --protect-args: file names travel in rsync's own protocol, and rsync 3.2.4 and later escape the destination folder
+  #   on the server's command line themselves;
+  # - --partial-dir (unless the folder already exists on the server): an interrupted file is sent again from the start.
+  rsync = ["rsync", "-a", "--no-owner", "--no-group", "--from0", "--files-from=-", "--timeout=90",
+           "-e", shlex.join(ssh), "--", str(root) + "/", destination(cfg)]
+  # idle disk priority, so recording always wins
+  return (["ionice", "-c3"] if shutil.which("ionice") else []) + rsync
+
+
+ERROR_READ_BYTES = 8192
+ERROR_MAX_CHARS = 160
+GENERIC_ERRORS = ("rsync error:", "rsync: connection unexpectedly closed")  # rsync's summary after the line that says why
+
+
+class Transfer:
+  """One rsync run. Its error output is kept, so a failure's status can say why."""
+  def __init__(self, cmd: list[str], manifest):
+    self._errors = tempfile.TemporaryFile()
+    self.process = subprocess.Popen(cmd, stdin=manifest, stdout=subprocess.DEVNULL, stderr=self._errors, start_new_session=True)
+
+  def poll(self) -> int | None:
+    return self.process.poll()
+
+  def wait(self, timeout: float) -> int:
+    return self.process.wait(timeout=timeout)
+
+  def error(self) -> str:
+    """The line that says why it failed (rsync's own summary lines follow it), or the last line, or ""."""
+    self._errors.seek(0)
+    lines = [line.strip() for line in self._errors.read(ERROR_READ_BYTES).decode(errors="replace").splitlines() if line.strip()]
+    useful = [line for line in lines if not line.startswith(GENERIC_ERRORS)]
+    return (useful or lines or [""])[0 if useful else -1][:ERROR_MAX_CHARS]
+
+  def close(self):
+    self._errors.close()
+
+
+def start_transfer(cfg: Config, root: Path, batch: dict[str, Group], directory: Path) -> Transfer:
+  """directory: where the SSH config file goes, written afresh before each copy"""
+  ssh_config_path = directory / SSH_CONFIG_NAME
+  _write_private(ssh_config_path, ssh_config(cfg))
+  with tempfile.TemporaryFile() as manifest:
+    for group in batch.values():
+      for name, *_ in group:
+        manifest.write(os.fsencode(name) + b"\0")
+    manifest.seek(0)
+    return Transfer(transfer_command(cfg, root, ssh_config_path), manifest)
+
+
+def stop_transfer(transfer: Transfer | None):
+  if transfer is None:
+    return
+  process = transfer.process
+  try:
+    os.killpg(process.pid, signal.SIGTERM)
+    process.wait(timeout=1)
+  except ProcessLookupError:
+    process.wait()
+  except subprocess.TimeoutExpired:
+    os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+  transfer.close()

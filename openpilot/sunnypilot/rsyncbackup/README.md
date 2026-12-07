@@ -1,0 +1,88 @@
+# rsync backup
+
+Copies your drives to your own server with rsync over SSH while the device is on a Wi-Fi network you
+choose, typically at home. It copies finished segments and the boot and crash logs from
+`/data/media/0/realdata/`, and never deletes anything on either side: once a file is on the server,
+it stays there when the device later deletes its own copy to make room.
+
+## Setting it up
+
+1. On the comma four, turn on **Settings → Device → rsync backup**. This creates
+   `/data/rsyncbackup/config.toml`, and `config.example.toml` next to it, which is rewritten at every
+   start so it always shows the current options; your own file is never changed. The switch's second
+   line shows the status.
+2. Over SSH, edit `config.toml`. Changes are picked up within five seconds. Only the network and the
+   destination have to be set; the rest shows its default.
+
+   ```toml
+   wifi_network = "MyNetwork"                     # REQUIRED: the Wi-Fi network's name (SSID)
+   destination = "user@server.local:/backups/comma/"  # REQUIRED: SSH user, server and absolute folder
+   identity_file = "/data/rsyncbackup/id_ed25519"  # optional
+   known_hosts = "/data/rsyncbackup/known_hosts"   # optional
+   port = 22                                       # optional
+   ```
+
+3. Make a key for the device with no passphrase (`ssh-keygen -t ed25519 -N "" -f /data/rsyncbackup/id_ed25519`,
+   then `chmod 600` it) and add its public key to the server account.
+4. Put the server's host key in `known_hosts` (for example `ssh-keyscan -p 22 server.local`, checked
+   against the server). For a port other than 22 the entry reads `[server.local]:2222`. Use the real
+   host name or address: the backup doesn't read `~/.ssh/config`.
+
+The key's and `known_hosts`' paths may use letters, digits, spaces and `. _ - / + , = @`.
+
+The server needs rsync on the account's path, and a folder the account can write.
+
+### Recommended: limit what the device's key can do
+
+The key is stored on the device. On the server, restrict it to rsync writing into the backup folder,
+so whoever holds it can't read the backup, delete from it, or run anything else. In the account's
+`~/.ssh/authorized_keys`, start the device's line with:
+
+```
+command="rrsync -wo -no-del /backups/comma",restrict ssh-ed25519 AAAA... comma
+```
+
+`rrsync` comes with rsync 3.2.4 and later (on some systems as `/usr/share/rsync/scripts/rrsync`).
+`-wo` allows writing only and `-no-del` refuses rsync's delete options. With it, `destination` names a
+folder relative to that one, for example `user@server.local:/`. The key can still overwrite a file it
+sends again, so keep snapshots of the backup folder on the server if that matters to you.
+
+## What it does
+
+- It copies only over Wi-Fi on the configured network: SSH is bound to the Wi-Fi interface, so it never
+  uses cellular data.
+- The server's name and the SSH user stay off the device's command lines, which drive logs record with
+  every running program: rsync and ssh are given the name `backup`, and `/data/rsyncbackup/ssh_config`,
+  written from `config.toml` before each copy, says where it leads. The folder on the server is still
+  on them.
+- Recording carries on during a copy. rsync runs at low CPU and disk priority, and copies only finished
+  segments: a segment still recording is copied once it closes.
+- **Arrival:** everything on the device when it reached the network, including the segment recording
+  at that moment, is copied first. Once all of it is on the server, the onroad view briefly shows
+  "Drive backed up through arrival" (below 10 mph and with no driving alert, like the OwnTracks
+  notice). Later segments are copied quietly.
+- Leaving the network stops the copy. Back within a minute, it carries on with the same arrival;
+  later, it starts a new one.
+- An interrupted file is sent again from the start on the next run; half-copied files never appear on
+  the server. If power is cut before the arrival is backed up, the next run copies whatever is left on
+  the device.
+- If the device deletes a segment before it was copied (for example when its storage is full), that
+  arrival is never announced as backed up.
+
+## Status
+
+The switch shows the status in brief, the part before any colon. The full text is in
+`/data/rsyncbackup/status` while the backup is on. Only the brief part is saved with the device's
+other settings, which are copied into every drive's logs:
+
+- "not configured: edit …" or "config error: …" with what to fix
+- "waiting for Wi-Fi: MyNetwork"
+- "copying, N left": segments of the arrival still to copy
+- "finishing": waiting for the segment that was recording on arrival to close
+- "up to date"
+- "paused, …" with the reason: Wi-Fi lost, an rsync error (its exit code, listed in `man rsync`, then
+  the message that says why, for example a refused host key or an option the server won't allow),
+  files deleted on the device before they were copied, or rsync couldn't start or a file couldn't be read
+- "paused, N not taken by the server: …" with rsync's message: the connection works, but the server
+  couldn't store a file of N segments (a full disk or a permission on the server, usually). Everything
+  else is still copied, and those are offered again every ten minutes
