@@ -16,6 +16,7 @@ from openpilot.system.manager.helpers import unblock_stdout, save_bootlog
 from openpilot.system.manager.process import ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
+from openpilot.system.loggerd.uploader import clear_locks
 from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
@@ -67,6 +68,10 @@ def manager_init() -> None:
     pass
   except PermissionError:
     print(f"WARNING: failed to make {Paths.shm_path()}")
+
+  # nothing is recording yet, so any lock is left from a power cut that ended the last drive mid-segment
+  if os.path.isdir(Paths.log_root()):
+    clear_locks(Paths.log_root())
 
   # set params
   serial = HARDWARE.get_serial()
