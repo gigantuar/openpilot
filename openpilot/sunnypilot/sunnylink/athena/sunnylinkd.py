@@ -288,7 +288,7 @@ def run_session(ws_uri: str, retries: int) -> None:
       timeout=SUNNYLINK_RECONNECT_TIMEOUT_S,
     )
     cloudlog.event("sunnylinkd.main.connected_ws", ws_uri=ws_uri, retries=retries, duration=time.monotonic() - start)
-    UploadQueueCache.initialize(upload_queue)
+    UploadQueueCache.initialize(upload_queue, "SunnylinkUploadQueue")
     handle_long_poll(ws, None)
   except Exception as e:
     if isinstance(e, (ConnectionError, TimeoutError, WebSocketException)):
