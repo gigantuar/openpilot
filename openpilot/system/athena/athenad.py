@@ -177,11 +177,14 @@ class AbortTransferException(Exception):
 
 class UploadQueueCache:
   lock = threading.Lock()
+  param = "AthenadUploadQueue"  # sunnylinkd runs these handlers too, and keeps its pending uploads under its own name
 
   @staticmethod
-  def initialize(upload_queue: Queue[UploadItem]) -> None:
+  def initialize(upload_queue: Queue[UploadItem], param: str | None = None) -> None:
+    if param is not None:
+      UploadQueueCache.param = param
     try:
-      upload_queue_json = Params().get("AthenadUploadQueue")
+      upload_queue_json = Params().get(UploadQueueCache.param)
       if upload_queue_json is not None:
         for item in upload_queue_json:
           upload_queue.put(UploadItem.from_dict(item))
@@ -194,7 +197,7 @@ class UploadQueueCache:
       with UploadQueueCache.lock:  # so an older snapshot can't overwrite a newer one
         # in-flight uploads too, the session can be killed at any time
         items = [{**item, "current": False, "progress": 0} for item in listUploadQueue()]
-        Params().put("AthenadUploadQueue", items, block=True)
+        Params().put(UploadQueueCache.param, items, block=True)
     except Exception:
       cloudlog.exception("athena.UploadQueueCache.cache.exception")
 

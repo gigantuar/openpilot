@@ -285,7 +285,7 @@ def main(exit_event: threading.Event | None = None):
 
   sunnylink_dongle_id = params.get("SunnylinkDongleId")
   sunnylink_api = SunnylinkApi(sunnylink_dongle_id)
-  UploadQueueCache.initialize(upload_queue)
+  UploadQueueCache.initialize(upload_queue, "SunnylinkUploadQueue")
 
   update_car_list_param()
 
