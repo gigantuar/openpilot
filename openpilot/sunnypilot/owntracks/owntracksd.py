@@ -18,6 +18,9 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.time_helpers import system_time_valid
+from openpilot.selfdrive.modeld.helpers import chestnut_present
+from openpilot.sunnypilot.models.helpers import get_active_bundle
+from openpilot.sunnypilot.models.model_name import DEFAULT_BIG_MODEL, DEFAULT_MODEL
 from openpilot.sunnypilot.owntracks import config as configuration
 from openpilot.sunnypilot.owntracks import debug_log
 from openpilot.sunnypilot.owntracks.debug_log import log
@@ -26,12 +29,15 @@ from openpilot.sunnypilot.owntracks.catchup import Catchup
 from openpilot.sunnypilot.owntracks.mqtt_link import Link, LinkState
 from openpilot.sunnypilot.owntracks.report import CONN_MOBILE, CONN_OFFLINE, CONN_WIFI, Fix, Trigger, location_message
 from openpilot.sunnypilot.owntracks.report_queue import Entry, ReportQueue
+from openpilot.sunnypilot.owntracks.takeover import TakeoverDetector
 
 RATE = 4  # Hz
 CONFIG_CHECK_S = 2.0
 FIX_MAX_AGE_S = 1.0  # gpsLocationSP is 20 Hz
 RAW_MAX_AGE_S = 2.0  # the raw fix (time, accuracy, altitude) counts as current this long
 CLOCK_TOLERANCE_S = 10.0  # the clock must agree with GPS time this closely before connecting
+PARKED_FIX_MAX_AGE_S = 10.0  # without a current fix, a report of where the car stopped uses one up to this old
+MODE_REPORT_MIN_S = 1.0  # a mode change is reported at least this long after the last report
 PARKED_MIN_MOVE_M = 5.0  # an end-of-drive report is sent if the car moved at least this far since the last report
 INFLIGHT = 20  # reports handed to the broker connection at once
 REFUSED_RETRY_S = 60.0  # after the broker refuses a report, try again after this long, doubling...
@@ -46,6 +52,15 @@ def network_conn(network_type: str) -> str:
   if network_type.startswith("cell"):
     return CONN_MOBILE
   return CONN_OFFLINE
+
+
+def model_name(params: Params) -> str:
+  """The short name of the driving model in use."""
+  chestnut = chestnut_present()
+  bundle = get_active_bundle(params, chestnut=chestnut)
+  if bundle is not None:
+    return bundle.internalName or bundle.displayName
+  return DEFAULT_BIG_MODEL if chestnut else DEFAULT_MODEL
 
 
 class Reporter:
@@ -75,6 +90,12 @@ class Reporter:
     self.started = False
     self._last_fix: Fix | None = None
     self._last_fix_time = 0.0
+    self._route_noted = False
+    self._old_route = ""  # the last drive's name, which stays in CurrentRoute until the next drive has its own
+    self._model = ""  # this drive's driving model
+    self._gear = "unknown"
+    self._modes: dict[str, bool] = {}  # as of the last report
+    self._takeover = TakeoverDetector()
     self._gps_ref: tuple[float, float] | None = None  # (GPS Unix time, monotonic time) of the latest raw fix
     self._raw_time = 0.0
     self._status = None
@@ -195,18 +216,69 @@ class Reporter:
       elif name == "op_set" and sm.recv_frame["carState"]:
         cruise = sm["carState"].cruiseState
         out[name] = round((cruise.speedCluster or cruise.speed) * 3.6)
+      elif name == "op_gear" and sm.recv_frame["carState"]:
+        out[name] = str(sm["carState"].gearShifter)
+      elif name == "op_driveid" and (drive_id := self.drive_id()):
+        out[name] = drive_id
+      elif name == "op_model":
+        self._model = self._model or model_name(self.params)
+        out[name] = self._model
       elif name == "op_ver" and self.version:
         out[name] = self.version
     return out
+
+  def drive_id(self) -> str:
+    route = self.params.get("CurrentRoute") or ""
+    return route if route != self._old_route else ""
+
+  # --- what gets a report of its own, if its field is in extras
+
+  def modes(self) -> dict[str, bool]:
+    """What's on. MADS stays on while the driver steers along, which happens many times a minute."""
+    assert self.cfg is not None
+    sm, out = self.sm, {}
+    if "op_steer" in self.cfg.extras and sm.recv_frame["carControl"]:
+      out["op_steer"] = bool(sm["carControl"].latActive)
+    if "op_mads" in self.cfg.extras and sm.recv_frame["selfdriveStateSP"]:
+      out["op_mads"] = str(sm["selfdriveStateSP"].mads.state) != "disabled"
+    if "op_acc" in self.cfg.extras and sm.recv_frame["carState"]:
+      out["op_acc"] = bool(sm["carState"].cruiseState.enabled)
+    return out
+
+  def _mode_changed(self) -> bool:
+    return any(self._modes.get(name, on) != on for name, on in self.modes().items())
+
+  def _park_shift(self) -> str | None:
+    """'park' when the car is shifted into Park, 'out of park' when it is shifted out, else None."""
+    assert self.cfg is not None
+    gear = str(self.sm["carState"].gearShifter) if self.sm.recv_frame["carState"] else "unknown"
+    if gear in ("unknown", self._gear):
+      return None
+    before, self._gear = self._gear, gear
+    if before == "unknown" or "op_gear" not in self.cfg.extras:
+      return None
+    return "park" if gear == "park" else "out of park" if before == "park" else None
+
+  def _took_over(self, now: float) -> bool:
+    assert self.cfg is not None
+    sm = self.sm
+    if "op_limit" not in self.cfg.extras or not (sm.recv_frame["carState"] and sm.recv_frame["carControl"]):
+      return False
+    cs, cc = sm["carState"], sm["carControl"]
+    return self._takeover.update(now, cc.latActive, cc.actuators.torque, cc.actuators.curvature, cs.vEgo, cs.steeringPressed, cs.steeringTorque)
 
   def conn(self) -> str:
     return network_conn(str(self.sm["deviceState"].networkType)) if self.sm.recv_frame["deviceState"] else CONN_OFFLINE
 
   def _enqueue(self, fix: Fix, why: str, now: float) -> None:
     assert self.cfg is not None and self.queue is not None and self.trigger is not None
-    report = location_message(fix, self.cfg.tid, self.conn(), why == "timer", self.extras())
+    extras = self.extras()
+    if why == "takeover":
+      extras["op_limit"] = "takeover"
+    report = location_message(fix, self.cfg.tid, self.conn(), why == "timer", extras)
     self.queue.append(report)
     self.trigger.reported(now, fix.lat, fix.lon)
+    self._modes = self.modes()
     log.info("report (%s), %d queued: %s", why, self.queue.pending(), report)
 
   def update_reports(self, now: float) -> None:
@@ -219,18 +291,30 @@ class Reporter:
     if started and not self.started:
       self.trigger.reset()
       self._last_fix = None
-    if not started and self.started and self._last_fix is not None and now - self._last_fix_time < 10.0:
+      self._model, self._gear = "", "unknown"
+      self._takeover.reset()
+    if not started and self.started and self._last_fix is not None and now - self._last_fix_time < PARKED_FIX_MAX_AGE_S:
       # end of the drive: report where the car stopped
       if self.trigger.moved_since_report(self._last_fix.lat, self._last_fix.lon, PARKED_MIN_MOVE_M):
         self._enqueue(self._last_fix, "end of drive", now)
     self.started = started
     if not started:
       return
+    shift, took_over = self._park_shift(), self._took_over(now)
     fix = self.current_fix(now)
     if fix is None:
+      if shift == "park" and self._last_fix is not None and now - self._last_fix_time < PARKED_FIX_MAX_AGE_S:
+        self._enqueue(self._last_fix, "park", now)
       return
     self._last_fix, self._last_fix_time = fix, now
     why = self.trigger.check(now, fix.lat, fix.lon)
+    if shift is not None:
+      # reported at once: turning the car off can cut the device's power, so Park may be the drive's last report
+      why = shift
+    elif took_over:
+      why = "takeover"
+    elif why is None and self._mode_changed() and self.trigger.since_report(now) >= MODE_REPORT_MIN_S:
+      why = "mode"
     if why is not None:
       self._enqueue(fix, why, now)
 
@@ -332,6 +416,10 @@ class Reporter:
     self.check_config(now)
     self._update_gps(now)
     self.update_reports(now)
+    if self.started:
+      self._route_noted = False
+    elif not self._route_noted and self.sm.recv_frame["deviceState"]:
+      self._old_route, self._route_noted = self.params.get("CurrentRoute") or "", True
     self.pump(now)
     self.write_status(now)
 

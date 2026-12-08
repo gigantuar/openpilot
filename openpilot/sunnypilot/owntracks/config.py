@@ -20,7 +20,7 @@ CONFIG_DIR = "/data/owntracks"
 CONFIG_NAME = "config.toml"
 EXAMPLE_NAME = "config.example.toml"
 PLACEHOLDER_HOST = "mqtt.example.com"
-EXTRAS = ("op_steer", "op_mads", "op_acc", "op_set", "op_ver")
+EXTRAS = ("op_steer", "op_mads", "op_acc", "op_set", "op_gear", "op_limit", "op_driveid", "op_model", "op_ver")
 MQTT_VERSIONS = ("3.1.1", "5")
 
 DEFAULT_CONFIG = """\
@@ -59,7 +59,11 @@ client_id = ""              # optional: empty = <user><device_id>
 displacement_m = 100        # optional: report after moving this far...
 interval_s = 300            # optional: ...or after this long, whichever comes first
 altitude = true             # optional: sea-level altitude (alt, vac)
-extras = ["op_steer", "op_mads", "op_acc", "op_set", "op_ver"]  # optional: [] for none
+# Extra fields. Some also send a report at the moment itself:
+#   op_steer, op_mads, op_acc   steering, MADS or cruise goes on or off
+#   op_gear                     shifting into or out of Park
+#   op_limit                    "takeover": you took over in a curve where the steering was at its limit
+extras = ["op_steer", "op_mads", "op_acc", "op_set", "op_gear", "op_limit", "op_driveid", "op_model", "op_ver"]  # optional: [] for none
 
 [queue]
 max_mb = 25                 # optional: the oldest unsent reports are dropped past this size
