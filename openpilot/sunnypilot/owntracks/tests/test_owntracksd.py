@@ -19,6 +19,8 @@ from unittest import mock
 import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.sunnypilot.models.helpers import REQUIRED_JSON_VERSION
+from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL
 from openpilot.sunnypilot.owntracks import config as configuration
 from openpilot.sunnypilot.owntracks import debug_log, owntracksd
 from openpilot.sunnypilot.owntracks.geoid import Geoid
@@ -261,7 +263,7 @@ class TestReporter(OpenpilotTestCase):
     self.write_config()
     path = os.path.join(self.dir, configuration.CONFIG_NAME)
     text = read_text(path).replace("altitude = true", "altitude = false")
-    text = text.replace('extras = ["op_steer", "op_mads", "op_acc", "op_set", "op_ver"]', "extras = []")
+    text = "\n".join("extras = []" if line.startswith("extras = ") else line for line in text.splitlines())
     with open(path, "w") as f:
       f.write(text)
     r = self.reporter()
@@ -270,6 +272,140 @@ class TestReporter(OpenpilotTestCase):
       check_location(self, msg)
       self.assertNotIn("alt", msg)
       self.assertFalse([k for k in msg if k.startswith("op_")])
+
+  # --- reports for what happens between the regular ones
+
+  def drive(self, r, seconds: float, speed: float = 0.0, **changes) -> list[dict]:
+    """Feeds the fixture's last row, with changes, for a while. Returns the reports this made."""
+    row = self.rows[-1] | {"car.vEgo": speed, "device.started": True, "latActive": False, "mads": "disabled", "car.cruiseEnabled": False}
+    fields = {k: changes.pop(k) for k in list(changes) if k in ("latActive", "mads")}
+    self.gear = changes.pop("gear", self.gear)
+    if "acc" in changes:
+      fields["car.cruiseEnabled"] = changes.pop("acc")
+    if not changes.pop("fix", True):
+      fields["sp.hasFix"] = False
+    started = changes.pop("started", True)
+    for _ in range(round(seconds * owntracksd.RATE)):
+      self.now += 1 / owntracksd.RATE
+      self.sm.feed(row | fields | {"raw.gpsTime": self.gps_time + self.now}, self.now, started=started)
+      self.sm.msgs["carState"].gearShifter = self.gear
+      for name, value in changes.items():
+        if name in ("torque", "curvature"):
+          setattr(self.sm.msgs["carControl"].actuators, name, value)
+        else:
+          setattr(self.sm.msgs["carState"], name, value)
+      r.step(self.now)
+    return self.reports(r)
+
+  def start_drive(self, extras: str | None = None) -> owntracksd.Reporter:
+    self.write_config()
+    if extras is not None:
+      path = os.path.join(self.dir, configuration.CONFIG_NAME)
+      text = "\n".join(f"extras = {extras}" if line.startswith("extras = ") else line for line in read_text(path).splitlines())
+      with open(path, "w") as f:
+        f.write(text)
+    self.now, self.gps_time, self.gear = BASE, self.rows[-1]["raw.gpsTime"], "park"
+    r = self.reporter()
+    self.assertEqual(len(self.drive(r, 3)), 1)  # the first fix
+    return r
+
+  def test_mode_changes(self):
+    r = self.start_drive()
+    self.drive(r, 5, gear="drive")
+    on = self.drive(r, 5, mads="enabled", latActive=True)
+    self.assertEqual([(m["op_mads"], m["op_steer"], m["op_acc"]) for m in on], [("enabled", True, False)])
+    # the driver steering along isn't a mode change
+    for _ in range(5):
+      self.assertEqual(self.drive(r, 2, mads="overriding", latActive=True), [])
+      self.assertEqual(self.drive(r, 2, mads="enabled", latActive=True), [])
+    self.assertEqual([m["op_acc"] for m in self.drive(r, 5, mads="enabled", latActive=True, acc=True)], [True])
+    self.assertEqual([m["op_steer"] for m in self.drive(r, 5, mads="enabled", acc=True)], [False])
+    off = self.drive(r, 5)
+    self.assertEqual([(m["op_mads"], m["op_acc"]) for m in off], [("disabled", False)])
+    self.assertNotIn("t", off[0])
+
+  def test_mode_changes_at_most_once_a_second(self):
+    r = self.start_drive()
+    self.drive(r, 5)
+    reports = []
+    for i in range(20):
+      reports += self.drive(r, 0.5, acc=i % 2 == 0)
+    self.assertLessEqual(len(reports), 10)
+    self.assertEqual(len({m["tst"] for m in reports}), len(reports))
+
+  def test_mode_change_without_a_fix_is_reported_with_the_next_one(self):
+    r = self.start_drive()
+    self.assertEqual(self.drive(r, 5, acc=True, fix=False), [])
+    self.assertEqual([m["op_acc"] for m in self.drive(r, 5, acc=True)], [True])
+
+  def test_park(self):
+    r = self.start_drive()
+    self.assertEqual([m["op_gear"] for m in self.drive(r, 0.25, gear="reverse")], ["reverse"])  # at once
+    self.assertEqual(self.drive(r, 5, gear="drive"), [])
+    self.assertEqual([m["op_gear"] for m in self.drive(r, 0.25, gear="park")], ["park"])  # at once
+    self.assertEqual(self.drive(r, 5, gear="unknown"), [])
+    self.assertEqual(self.drive(r, 5, gear="park"), [])
+    # out of Park without a fix: there is no position to report
+    self.assertEqual(self.drive(r, 5, gear="drive", fix=False), [])
+    self.assertEqual(self.drive(r, 5), [])
+    # into Park right after another report, and in a garage
+    self.assertEqual(len(self.drive(r, 0.25, acc=True)), 1)
+    self.assertEqual([m["op_gear"] for m in self.drive(r, 0.25, acc=True, gear="park")], ["park"])
+    self.drive(r, 5, gear="drive")
+    self.drive(r, 5, fix=False)
+    self.assertEqual([m["op_gear"] for m in self.drive(r, 5, gear="park", fix=False)], ["park"])
+    # the last fix is too old
+    self.drive(r, 5, gear="drive")
+    self.drive(r, 15, fix=False)
+    self.assertEqual(self.drive(r, 5, gear="park", fix=False), [])
+
+  def test_takeover(self):
+    r = self.start_drive()
+    curve = {"mads": "enabled", "latActive": True, "speed": 15.0, "torque": 1.0, "curvature": -0.01}
+    self.assertFalse([m for m in self.drive(r, 5, gear="drive", **curve) if "op_limit" in m])
+    took_over = self.drive(r, 5, steeringPressed=True, steeringTorque=2000.0, **curve)
+    self.assertEqual([m["op_limit"] for m in took_over], ["takeover"])
+    self.assertFalse([m for m in self.drive(r, 5, steeringPressed=False, mads="enabled", latActive=True, torque=0.0) if "op_limit" in m])
+
+  def test_only_wanted_fields_send_reports(self):
+    r = self.start_drive('["op_ver"]')
+    reports = self.drive(r, 5, gear="drive", mads="enabled", latActive=True, acc=True, speed=15.0, torque=1.0, curvature=-0.01)
+    reports += self.drive(r, 5, mads="enabled", latActive=True, speed=15.0, steeringPressed=True, steeringTorque=2000.0)
+    self.assertEqual(reports + self.drive(r, 5, gear="park"), [])
+
+  def test_drive_id_and_model(self):
+    self.params.put("CurrentRoute", "00000001--0123456789", block=True)
+    self.write_config()
+    self.now, self.gps_time, self.gear = BASE, self.rows[-1]["raw.gpsTime"], "park"
+    r = self.reporter()
+    self.drive(r, 2, started=False)
+    # the next drive has begun, but still carries the last one's name
+    first = self.drive(r, 2)
+    self.assertNotIn("op_driveid", first[0])
+    self.assertEqual(first[0]["op_model"], DEFAULT_MODEL)
+    self.params.put("CurrentRoute", "00000002--abcdef0123", block=True)
+    self.assertEqual([m["op_driveid"] for m in self.drive(r, 2, acc=True)], ["00000002--abcdef0123"])
+    # another model, picked while parked
+    self.drive(r, 2, started=False)
+    bundle = {"internalName": "TEST", "displayName": "Test Model", "minimumSelectorVersion": REQUIRED_JSON_VERSION}
+    self.params.put("ModelManager_ActiveBundle", bundle, block=True)
+    self.params.put("CurrentRoute", "00000003--abcdef0123", block=True)
+    self.assertEqual([(m["op_driveid"], m["op_model"]) for m in self.drive(r, 2)], [("00000003--abcdef0123", "TEST")])
+
+  def test_out_of_park_before_the_first_fix(self):
+    self.write_config()
+    self.now, self.gps_time, self.gear = BASE, self.rows[-1]["raw.gpsTime"], "park"
+    r = self.reporter()
+    self.assertEqual(self.drive(r, 5, fix=False) + self.drive(r, 5, gear="drive", fix=False), [])
+    self.assertEqual([m["op_gear"] for m in self.drive(r, 5)], ["drive"])  # the first fix, without waiting for 100 m
+
+  def test_drive_id_when_started_during_a_drive(self):
+    self.params.put("CurrentRoute", "00000001--0123456789", block=True)
+    self.write_config()
+    self.now, self.gps_time, self.gear = BASE, self.rows[-1]["raw.gpsTime"], "drive"
+    r = self.reporter()
+    r.step(self.now)  # nothing received yet
+    self.assertEqual([m["op_driveid"] for m in self.drive(r, 2)], ["00000001--0123456789"])
 
   def test_config_lifecycle(self):
     r = self.reporter()
