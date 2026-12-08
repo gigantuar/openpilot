@@ -47,3 +47,9 @@ class TestCardHandsOver(OpenpilotTestCase):
     car.sm.valid['modelV2'] = False
     self._controls_step()
     assert self.applied[-1] is None
+
+  def test_learned_values_kept_up(self):
+    assert self.car.learned_values.CI is self.CI
+    for _ in range(3):
+      self._controls_step()
+    assert self.car.learned_values.steps == 3
