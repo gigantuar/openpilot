@@ -8,6 +8,7 @@ OwnTracks location messages (https://owntracks.org/booklet/tech/json/) and when 
 
 Reports follow the OwnTracks app's "move" mode: one as soon as the car has moved
 displacement_m since the last report, or interval_s has passed, whichever comes first.
+owntracksd adds reports of its own for what happens in between (a mode change, a shift into or out of Park).
 """
 import math
 from dataclasses import dataclass
@@ -82,6 +83,9 @@ class Trigger:
 
   def reported(self, now: float, lat: float, lon: float) -> None:
     self.last = (now, lat, lon)
+
+  def since_report(self, now: float) -> float:
+    return now - self.last[0] if self.last is not None else math.inf
 
   def moved_since_report(self, lat: float, lon: float, min_m: float) -> bool:
     return self.last is None or distance_m(self.last[1], self.last[2], lat, lon) >= min_m
