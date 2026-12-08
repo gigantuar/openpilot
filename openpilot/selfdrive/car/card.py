@@ -24,6 +24,7 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+from openpilot.sunnypilot.selfdrive.car.learned_values import LearnedValues
 
 REPLAY = "REPLAY" in os.environ
 
@@ -122,6 +123,8 @@ class Car:
       assert RI is not None
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
+
+    self.learned_values = LearnedValues(self.CI, self.params)
 
     self.CP.alternativeExperience = 0
     # mads
@@ -280,6 +283,7 @@ class Car:
       model = self.sm['modelV2'] if self.sm.valid['modelV2'] else None
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos, model)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+      self.learned_values.update()
 
       self.CC_prev = CC
 
