@@ -39,14 +39,15 @@ class TestCardHandsOver(OpenpilotTestCase):
     # no model output yet
     self._controls_step()
     assert self.applied == [None]
-    # one that is valid goes to the car code as it is
-    car.sm.valid['modelV2'] = True
-    self._controls_step()
-    assert self.applied[-1] is car.sm['modelV2']
-    # one that isn't does not
-    car.sm.valid['modelV2'] = False
-    self._controls_step()
-    assert self.applied[-1] is None
+    # one that is valid and still coming goes to the car code as it is
+    for alive, valid in [(True, True), (True, False), (False, True), (False, False), (True, True)]:
+      car.sm.alive['modelV2'], car.sm.valid['modelV2'] = alive, valid
+      self._controls_step()
+      if alive and valid:
+        assert self.applied[-1] is car.sm['modelV2']
+      else:
+        # the last output of a model that has stopped is not handed over for ever
+        assert self.applied[-1] is None
 
   def test_learned_values_kept_up(self):
     assert self.car.learned_values.CI is self.CI

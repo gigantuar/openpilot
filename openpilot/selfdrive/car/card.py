@@ -280,7 +280,7 @@ class Car:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       # the driving model's output, for cars whose dash is drawn from it
-      model = self.sm['modelV2'] if self.sm.valid['modelV2'] else None
+      model = self.sm['modelV2'] if self.sm.alive['modelV2'] and self.sm.valid['modelV2'] else None
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos, model)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
       self.learned_values.update()
