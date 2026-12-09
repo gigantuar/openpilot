@@ -47,12 +47,13 @@ from openpilot.common.realtime import set_core_affinity
 from openpilot.common.hardware import HARDWARE, PC
 from openpilot.system.loggerd.config import CAMERA_FPS, SEGMENT_LENGTH
 from openpilot.system.loggerd.xattr_cache import getxattr, setxattr
+from openpilot.sunnypilot import data_controls
 from openpilot.tools.lib.helpers import RE
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
-from openpilot.system.athena.rpc import (boolean, dict_of, dispatcher, either, handle, integer, is_call, is_response,
-                                         list_of, loads, number, one_of, regex, struct)
+from openpilot.system.athena.rpc import (MethodMap, boolean, dict_of, dispatcher, either, handle, integer, is_call,
+                                         is_response, list_of, loads, number, one_of, regex, struct)
 
 
 ATHENA_HOST = os.getenv('ATHENA_HOST', 'wss://athena.comma.ai')
@@ -202,6 +203,48 @@ class UploadQueueCache:
       cloudlog.exception("athena.UploadQueueCache.cache.exception")
 
 
+# Data controls decide what the handlers below send: comma's, or sunnylink's telemetry in sunnylinkd, which runs them
+# for sunnylink and sets this False
+APPLY_DATA_CONTROLS: bool = True
+
+
+def drive_shared(route: str) -> bool:
+  """A drive's full video, as in a clip"""
+  if not APPLY_DATA_CONTROLS:
+    return data_controls.route_shared_with_sunnylink(Params(), route)
+  return data_controls.route_shared(Params(), route, firehose=True)
+
+
+def path_shared(path: str) -> bool:
+  """A file of a drive or a start-up, or a clip"""
+  if os.path.dirname(os.path.realpath(path)) == os.path.realpath(video_clips.clip_path):
+    clip = video_clips._on_disk(only=os.path.basename(path)).get(os.path.basename(path))
+    return clip is not None and drive_shared(clip["route"])
+  roots = (Paths.log_root(), Paths.log_root_external())
+  if not APPLY_DATA_CONTROLS:
+    return data_controls.file_shared_with_sunnylink(Params(), path, roots)
+  return data_controls.file_shared(Params(), path, roots)
+
+
+def live_data_shared() -> bool:
+  """Live data and video, as the switch is now"""
+  if not APPLY_DATA_CONTROLS:
+    return data_controls.telemetry_enabled(Params())
+  return data_controls.firehose_enabled(Params())
+
+
+def device_log_shared(name: str, is_sunnylink: bool) -> bool:
+  if is_sunnylink:
+    return data_controls.device_log_shared_with_sunnylink(Params(), name)
+  return data_controls.device_log_shared(Params(), name)
+
+
+def stats_shared(is_sunnylink: bool) -> bool:
+  if is_sunnylink:
+    return data_controls.telemetry_enabled(Params())
+  return data_controls.firehose_enabled(Params())
+
+
 def get_route_source() -> str | None:
   # local address of the default route. connecting a UDP socket does the route lookup without sending anything
   try:
@@ -263,7 +306,9 @@ def run_session(ws_uri: str, dongle_id: str, retries: int) -> None:
 COMMA_PROXY_URI = regex(r'wss://ssh\.comma\.ai(:(443|8443))?/[0-9a-f]{16}')
 
 
-def jsonrpc_handler(end_event: threading.Event, localProxyHandler = None, proxy_uri_validator = COMMA_PROXY_URI) -> None:
+def jsonrpc_handler(end_event: threading.Event, localProxyHandler = None, proxy_uri_validator = COMMA_PROXY_URI,
+                    methods: MethodMap = dispatcher) -> None:
+  """methods: the ones a call may reach"""
   if localProxyHandler is not None:
     dispatcher.add_method(localProxyHandler, name="startLocalProxy",
                           remote_ws_uri=proxy_uri_validator, local_port=one_of(8022, *LOCAL_PORT_WHITELIST))
@@ -273,7 +318,7 @@ def jsonrpc_handler(end_event: threading.Event, localProxyHandler = None, proxy_
       msg = loads(data)
       if is_call(msg):
         cloudlog.event("athena.jsonrpc_handler.call_method", data=data)
-        send_queue_push(handle(msg, dispatcher), SEND_PRIORITY_HIGH)
+        send_queue_push(handle(msg, methods), SEND_PRIORITY_HIGH)
       elif is_response(msg):
         log_recv_queue.put_nowait(data)
       else:
@@ -336,6 +381,11 @@ def upload_handler(end_event: threading.Event) -> None:
         with UploadQueueCache.lock:  # so a cache snapshot never saves it
           cur_upload_items[tid] = None
           cancelled_uploads.remove(item.id)
+        continue
+
+      if not path_shared(item.path):  # a data control was turned off since it was requested
+        cloudlog.event("athena.upload_handler.not_shared", fn=item.path)
+        finish_upload(tid)
         continue
 
       # Remove item if too old
@@ -408,6 +458,8 @@ def _do_upload(upload_item: UploadItem, callback: Callable | None = None) -> req
 # security: user should be able to request any message from their car
 @dispatcher.add_method(service=one_of(*SERVICE_LIST), timeout=integer(0, 10_000))
 def getMessage(service: str, timeout: int = 1000) -> dict:
+  if not live_data_shared():
+    raise PermissionError("live data not shared")
   socket = messaging.sub_sock(service, timeout=timeout)
   try:
     ret = messaging.recv_one(socket)
@@ -456,9 +508,10 @@ def scan_dir(path: str, prefix: str, base: str | None = None) -> list[str]:
 
 @dispatcher.add_method(prefix=either(one_of(''), regex(DATA_PATH)))
 def listDataDirectory(prefix='') -> list[str]:
-  internal_files = scan_dir(Paths.log_root(), prefix, Paths.log_root())
+  internal_files = [f for f in scan_dir(Paths.log_root(), prefix, Paths.log_root()) if path_shared(os.path.join(Paths.log_root(), f))]
   try:
-    external_files = scan_dir(Paths.log_root_external(), prefix, Paths.log_root_external())
+    external_files = [f for f in scan_dir(Paths.log_root_external(), prefix, Paths.log_root_external())
+                      if path_shared(os.path.join(Paths.log_root_external(), f))]
   except FileNotFoundError:
     external_files = []
   return sorted(set(internal_files + external_files))
@@ -562,6 +615,8 @@ class VideoClips:
       temporary_path = os.path.join(self.clip_path, f".{clip.filename}")
       output_path = os.path.join(self.clip_path, clip.filename)
       try:
+        if not drive_shared(clip.route):
+          raise PermissionError("drive not shared")
         first_segment = math.floor(clip.source_start_time / SEGMENT_LENGTH)
         inputs = (
           os.path.join(Paths.log_root(), f"{clip.route}--{segment}", clip.camera)
@@ -583,7 +638,7 @@ class VideoClips:
           with suppress(OSError):
             os.unlink(path)
 
-  def _on_disk(self) -> dict[str, dict]:
+  def _on_disk(self, only: str | None = None) -> dict[str, dict]:
     clips = {}
     try:
       entries = os.scandir(self.clip_path)
@@ -591,7 +646,7 @@ class VideoClips:
       return clips
     with entries:
       for entry in entries:
-        if entry.name.startswith(".") or not entry.is_file():
+        if entry.name.startswith(".") or not entry.is_file() or only not in (None, entry.name):
           continue
         probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=ai.comma.clip.settings",
                                 "-of", "json", entry.path], capture_output=True, text=True)
@@ -640,6 +695,8 @@ class VideoClips:
     route_match = re.fullmatch(RE.ROUTE_NAME, route)
     assert route_match is not None, "invalid route"
     route_name = route_match.group("log_id")
+    if not drive_shared(route_name):
+      raise PermissionError("drive not shared")
     camera = clip["camera"]
     filename = clip["filename"]
     assert camera == os.path.basename(camera) and camera.endswith("camera.hevc"), "invalid camera filename"
@@ -659,8 +716,9 @@ class VideoClips:
     for request in requests:
       encoding = os.path.exists(os.path.join(self.clip_path, f".{request.filename}"))
       clips[request.filename] = {**asdict(request), "status": "encoding" if encoding else "queued"}
-    state = {"clips": sorted(clips.values(), key=lambda clip: clip["requested_at"], reverse=True)}
-    if route_match is not None:
+    shared = [clip for clip in clips.values() if drive_shared(clip["route"])]
+    state = {"clips": sorted(shared, key=lambda clip: clip["requested_at"], reverse=True)}
+    if route_match is not None and drive_shared(route_match.group("log_id")):
       route_name = route_match.group("log_id")
       state.update({"route": route_name, "cameras": self._available_ranges(route_name)})
     return state
@@ -676,6 +734,8 @@ class VideoClips:
     assert filename == os.path.basename(filename) and not filename.startswith("."), "invalid filename"
     assert isinstance(offset, int) and offset >= 0, "invalid offset"
     path = os.path.join(self.clip_path, filename)
+    if not path_shared(path):
+      raise PermissionError("drive not shared")
     size = os.path.getsize(path)
     assert offset <= size, "offset past end of file"
     with open(path, "rb") as f:
@@ -719,6 +779,10 @@ def uploadFilesToUrls(files_data: list[UploadFileDict]) -> UploadFilesToUrlRespo
     elif os.path.exists(path_external) or os.path.exists(strip_zst_extension(path_external)):
       path = path_external
     else:
+      failed.append(file.fn)
+      continue
+
+    if not path_shared(path):
       failed.append(file.fn)
       continue
 
@@ -885,6 +949,8 @@ def getNetworkMetered() -> bool:
 
 @dispatcher.add_method(sdp=regex(r'[\x20-\x7e\r\n]*'), enabled=boolean)
 def startStream(sdp: str, enabled: bool) -> dict:
+  if not live_data_shared():
+    raise PermissionError("live video not shared")
   from openpilot.system.webrtc.helpers import StreamRequestBody, post_stream_request, wait_for_webrtcd
   params = Params()
   bridge_services_in = []
@@ -927,7 +993,8 @@ def get_logs_to_send_sorted(log_attr_name=LOG_ATTR_NAME) -> list[str]:
     if not time_sent or curr_time - time_sent > 3600:
       logs.append(log_entry)
   # excluding most recent (active) log file
-  return sorted(logs)[:-1]
+  is_sunnylink = log_attr_name != LOG_ATTR_NAME
+  return [name for name in sorted(logs)[:-1] if device_log_shared(name, is_sunnylink)]
 
 
 def add_log_to_queue(log_path, log_id, is_sunnylink=False):
@@ -1009,6 +1076,9 @@ def log_handler(end_event: threading.Event, log_attr_name=LOG_ATTR_NAME) -> None
         log_entry = log_files.pop() # newest log file
         cloudlog.debug(f"athena.log_handler.forward_request {log_entry}")
         try:
+          if not device_log_shared(log_entry, is_sunnylink):  # a data control was turned off since the scan
+            log_files = []
+            continue
           curr_time = int(time.time())  # noqa: TID251
           log_path = os.path.join(Paths.swaglog_root(), log_entry)
           setxattr(log_path, log_attr_name, int.to_bytes(curr_time, 4, sys.byteorder))
@@ -1052,6 +1122,8 @@ def stat_handler(end_event: threading.Event, stats_dir=None, is_sunnylink=False)
     curr_scan = time.monotonic()
     try:
       if curr_scan - last_scan > 10:
+        if not stats_shared(is_sunnylink):  # what waits is dropped: none of it goes later
+          data_controls.discard_stats(stats_dir)
         stat_filenames = list(filter(lambda name: not name.startswith(tempfile.gettempprefix()), os.listdir(stats_dir)))
         if len(stat_filenames) > 0:
           stat_path = os.path.join(stats_dir, stat_filenames[0])
@@ -1221,13 +1293,19 @@ def main(exit_event: threading.Event | None = None):
   clip_worker = fork(video_clips.worker)
   try:
     while not exit_event.is_set():
+      if not data_controls.connect_enabled(params):
+        params.remove("LastAthenaPingTime")
+        data_controls.discard_stats(Paths.stats_root())
+        exit_event.wait(5)
+        continue
       if (new_source := get_route_source()) != route_source:
         route_source, conn_retries = new_source, 0  # a new network starts over without backoff
 
       session, started = fork(run_session, ws_uri, dongle_id, conn_retries), time.monotonic()
       retry_at = math.inf
       # back off once the session ends, but reconnect right away when the network changes
-      while time.monotonic() < retry_at and get_route_source() == route_source and not exit_event.wait(0.1):
+      while (time.monotonic() < retry_at and get_route_source() == route_source and data_controls.connect_enabled(params)
+             and not exit_event.wait(0.1)):
         if not clip_worker.is_alive():
           clip_worker = fork(video_clips.worker)
         if retry_at == math.inf and not session.is_alive():

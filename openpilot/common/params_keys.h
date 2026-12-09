@@ -305,6 +305,21 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"TorqueParamsOverrideFriction", {PERSISTENT | BACKUP, FLOAT, "0.1"}},
     {"TorqueParamsOverrideLatAccelFactor", {PERSISTENT | BACKUP, FLOAT, "2.5"}},
 
+    // Data controls: what the device shares with comma and sunnylink, and where each switch's sharing starts.
+    // Not BACKUP, and set on the device only: a restored or remote setting mustn't share older data
+    {"CommaConnectEnabled", {PERSISTENT, BOOL, "1"}},
+    {"CommaConnectFromBoot", {PERSISTENT, INT, "0"}},
+    {"CommaConnectFromLog", {PERSISTENT, INT, "0"}},
+    {"CommaConnectFromRoute", {PERSISTENT, INT, "0"}},
+    {"CommaFirehoseEnabled", {PERSISTENT, BOOL, "1"}},
+    {"CommaFirehoseFromBoot", {PERSISTENT, INT, "0"}},
+    {"CommaFirehoseFromLog", {PERSISTENT, INT, "0"}},
+    {"CommaFirehoseFromRoute", {PERSISTENT, INT, "0"}},
+    {"SunnylinkTelemetryEnabled", {PERSISTENT, BOOL, "1"}},
+    {"SunnylinkTelemetryFromBoot", {PERSISTENT, INT, "0"}},
+    {"SunnylinkTelemetryFromLog", {PERSISTENT, INT, "0"}},
+    {"SunnylinkTelemetryFromRoute", {PERSISTENT, INT, "0"}},
+
     // OwnTracks location reporting (broker settings live in /data/owntracks/config.toml, never here)
     {"OwnTracksEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"OwnTracksStatus", {CLEAR_ON_MANAGER_START, STRING}},
