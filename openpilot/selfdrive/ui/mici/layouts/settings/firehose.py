@@ -10,6 +10,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.lib.api_helpers import get_token
 from openpilot.selfdrive.ui.ui_state import ui_state, device
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
+from openpilot.sunnypilot import data_controls
 from openpilot.selfdrive.ui.mici.widgets.button import GreyBigButton
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignmentVertical
 from openpilot.system.ui.lib.multilang import tr, tr_noop
@@ -62,11 +63,17 @@ class FirehoseLayoutBase(Widget):
       return 0
 
   @staticmethod
+  def _turned_on() -> bool:
+    return data_controls.firehose_enabled(ui_state.params)
+
+  @staticmethod
   def _is_active() -> bool:
-    # connected to an unmetered network
-    return not ui_state.sm["deviceState"].networkMetered and ui_state.sm["deviceState"].networkType != 0
+    # turned on, and connected to an unmetered network
+    return FirehoseLayoutBase._turned_on() and not ui_state.sm["deviceState"].networkMetered and ui_state.sm["deviceState"].networkType != 0
 
   def _get_status(self) -> tuple[str, rl.Color]:
+    if not self._turned_on():
+      return tr("INACTIVE: turned off in Device settings"), self.RED
     if self._is_active():
       return tr("ACTIVE"), self.GREEN
     else:
@@ -89,7 +96,7 @@ class FirehoseLayoutBase(Widget):
   def _update_loop(self):
     drop_realtime()
     while self._running:
-      if not ui_state.started and device._awake:
+      if not ui_state.started and device._awake and data_controls.connect_enabled(self._params):
         self._fetch_firehose_stats()
       time.sleep(self.UPDATE_INTERVAL)
 
@@ -146,6 +153,8 @@ class FirehoseLayout(NavScroller, FirehoseLayoutBase):
 
     self._status_card.active = self._is_active()
     status_text = tr("active") if self._status_card.active else tr("connect to an\nunmetered network")
+    if not self._turned_on():
+      status_text = tr("turned off in\nDevice settings")
     if self._status_card.get_value() != status_text:
       self._status_card.set_value(status_text)
 
