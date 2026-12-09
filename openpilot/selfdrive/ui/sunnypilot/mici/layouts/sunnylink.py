@@ -11,8 +11,10 @@ from openpilot.cereal import custom
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigToggle
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog, BigConfirmationDialog
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.onboarding import SunnylinkConsentPage
+from openpilot.selfdrive.ui.sunnypilot.mici.widgets.data_controls import SharingToggle
 from openpilot.selfdrive.ui.sunnypilot.mici.widgets.sunnylink_pairing_dialog import SunnylinkPairingDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.sunnypilot import data_controls
 from openpilot.sunnypilot.sunnylink.api import UNREGISTERED_SUNNYLINK_DONGLE_ID
 from openpilot.system.ui.lib.application import gui_app, MousePos, FontWeight
 from openpilot.system.ui.lib.multilang import tr
@@ -61,21 +63,31 @@ class SunnylinkLayoutMici(NavScroller):
 
     self._sunnylink_info = SunnylinkInfo()
 
-    self._sunnylink_toggle = BigToggle(text=tr("enable sunnylink"),
-                                       initial_state=self._sunnylink_enabled,
-                                       toggle_callback=self._sunnylink_toggle_callback)
+    sunnylink_icon = gui_app.texture("../../sunnypilot/selfdrive/assets/icons_mici/sunnylink.png", 76, 44)
+    self._sunnylink_toggle = SharingToggle(tr("enable sunnylink"), sunnylink_icon, self._sunnylink_toggle_callback,
+                                           initial_state=self._sunnylink_enabled, name=tr("sunnylink"))
     self._sunnylink_sponsor_button = SunnylinkPairBigButton(sponsor_pairing=False)
     self._sunnylink_pair_button = SunnylinkPairBigButton(sponsor_pairing=True)
     self._backup_btn = BigButton(tr("backup settings"), "")
     self._backup_btn.set_click_callback(lambda: self._handle_backup_restore_btn(restore=False))
     self._restore_btn = BigButton(tr("restore settings"), "")
     self._restore_btn.set_click_callback(lambda: self._handle_backup_restore_btn(restore=True))
-    self._sunnylink_uploader_toggle = BigToggle(text=tr("sunnylink uploader"), initial_state=False,
+    self._sunnylink_uploader_toggle = BigToggle(text=tr("sunnylink uploader"),
+                                                initial_state=ui_state.params.get_bool("EnableSunnylinkUploader"),
                                                 toggle_callback=self._sunnylink_uploader_callback)
+    self._sunnylink_uploader_toggle.set_enabled(lambda: data_controls.enabled(ui_state.params, data_controls.TELEMETRY))
+    self._telemetry_toggle = SharingToggle(tr("sunnylink telemetry"), sunnylink_icon, self._telemetry_callback,
+                                           initial_state=data_controls.enabled(ui_state.params, data_controls.TELEMETRY),
+                                           description=tr("Everything sunnylink receives from this device but its settings: " +
+                                                          "uploads, files it asks for, device logs, statistics, live data and " +
+                                                          "video, and remote SSH. Off, sunnylink can only read and change the " +
+                                                          "settings it shows, settings backups don't run, and nothing recorded " +
+                                                          "while it's off is sent later."))
 
     self._scroller.add_widgets([
       self._sunnylink_info,
       self._sunnylink_toggle,
+      self._telemetry_toggle,  # shown with sunnylink off too, so it can be off before sunnylink comes on
       self._sunnylink_sponsor_button,
       self._sunnylink_pair_button,
       self._backup_btn,
@@ -89,9 +101,12 @@ class SunnylinkLayoutMici(NavScroller):
     self._sunnylink_toggle.set_checked(self._sunnylink_enabled)
     self._sunnylink_pair_button.set_visible(self._sunnylink_enabled)
     self._sunnylink_sponsor_button.set_visible(self._sunnylink_enabled)
-    self._backup_btn.set_visible(self._sunnylink_enabled)
-    self._restore_btn.set_visible(self._sunnylink_enabled)
+    telemetry = data_controls.enabled(ui_state.params, data_controls.TELEMETRY)
+    self._telemetry_toggle.set_checked(telemetry)
+    self._backup_btn.set_visible(self._sunnylink_enabled and telemetry)  # settings backups run only with telemetry
+    self._restore_btn.set_visible(self._sunnylink_enabled and telemetry)
     self._sunnylink_uploader_toggle.set_visible(self._sunnylink_enabled)
+    self._sunnylink_uploader_toggle.set_checked(ui_state.params.get_bool("EnableSunnylinkUploader"))
     self.handle_backup_restore_progress()
 
     self._sunnylink_info.device_id_text.set_text(ui_state.params.get("SunnylinkDongleId") or UNREGISTERED_SUNNYLINK_DONGLE_ID)
@@ -127,25 +142,33 @@ class SunnylinkLayoutMici(NavScroller):
 
     def sl_terms_accepted():
       ui_state.params.put("CompletedSunnylinkConsentVersion", sunnylink_consent_version)
-      ui_state.params.put_bool("SunnylinkEnabled", True)
+      ui_state.params.put_bool("SunnylinkEnabled", True, block=True)
+      data_controls.follow_telemetry(ui_state.params)
       gui_app.pop_widget()
 
     def sl_terms_declined():
       ui_state.params.put("CompletedSunnylinkConsentVersion", sunnylink_consent_declined)
-      ui_state.params.put_bool("SunnylinkEnabled", False)
+      ui_state.params.put_bool("SunnylinkEnabled", False, block=True)
+      data_controls.follow_telemetry(ui_state.params)
       gui_app.pop_widget()
 
     if state and not sl_consent and not sl_enabled:
       sl_terms_dlg = SunnylinkConsentPage(on_accept=sl_terms_accepted, on_decline=sl_terms_declined)
       gui_app.push_widget(sl_terms_dlg)
     else:
-      ui_state.params.put_bool("SunnylinkEnabled", state)
+      ui_state.params.put_bool("SunnylinkEnabled", state, block=True)  # read back at once
+      data_controls.follow_telemetry(ui_state.params)
 
     ui_state.update_params()
 
   @staticmethod
   def _sunnylink_uploader_callback(state: bool):
     ui_state.params.put_bool("EnableSunnylinkUploader", state)
+
+  @staticmethod
+  def _telemetry_callback(state: bool):
+    ui_state.params.put_bool(data_controls.TELEMETRY, state, block=True)
+    data_controls.follow_telemetry(ui_state.params)
 
   def _handle_backup_restore_btn(self, restore: bool = False):
     lbl = tr("slide to restore") if restore else tr("slide to backup")

@@ -20,6 +20,7 @@ from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.system.ui.widgets.html_render import HtmlRenderer
 from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
 from openpilot.selfdrive.ui.sunnypilot.mici.widgets.owntracks_toggle import OwnTracksToggle
+from openpilot.selfdrive.ui.sunnypilot.mici.widgets.data_controls import comma_connect_toggle, firehose_toggle
 
 
 class ReviewTermsPage(TermsPage, NavScroller):
@@ -190,7 +191,11 @@ class DeviceLayoutMici(NavScroller):
                                              "Audio is included in dashcam videos in sunnylink.")
     record_mic.set_enabled(lambda: not ui_state.engaged)
     owntracks_toggle = OwnTracksToggle()
-    self._param_toggles = (("RecordFront", record_front), ("RecordAudio", record_mic), ("OwnTracksEnabled", owntracks_toggle))
+    connect_toggle = comma_connect_toggle()
+    firehose = firehose_toggle(connect_toggle)
+    self._pairing_button.set_enabled(connect_toggle.is_on)
+    self._param_toggles = (("CommaConnectEnabled", connect_toggle), ("CommaFirehoseEnabled", firehose),
+                           ("RecordFront", record_front), ("RecordAudio", record_mic), ("OwnTracksEnabled", owntracks_toggle))
 
     regulatory_btn = BigButton("regulatory info", "", gui_app.texture("icons_mici/settings/device/info.png", 64, 64))
     regulatory_btn.set_click_callback(self._on_regulatory)
@@ -211,6 +216,8 @@ class DeviceLayoutMici(NavScroller):
     self._scroller.add_widgets([
       DeviceInfoLayoutMici(),
       self._pairing_button,
+      connect_toggle,
+      firehose,
       self._metric_toggle,
       record_front,
       record_mic,
