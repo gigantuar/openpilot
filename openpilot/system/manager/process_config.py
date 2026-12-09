@@ -12,7 +12,7 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.sunnypilot.mapd.mapd_manager import MAPD_PATH
 
 from openpilot.sunnypilot.models.helpers import get_active_model_runner
-from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, use_sunnylink_uploader
+from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, sunnylink_telemetry, use_sunnylink_uploader
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
 
@@ -81,6 +81,10 @@ def sunnylink_ready_shim(started, params, CP: car.CarParams) -> bool:
 def sunnylink_need_register_shim(started, params, CP: car.CarParams) -> bool:
   """Shim for sunnylink_need_register to match the process manager signature."""
   return sunnylink_need_register(params)
+
+def sunnylink_telemetry_shim(started, params, CP: car.CarParams) -> bool:
+  """Shim for sunnylink_ready and sunnylink_telemetry to match the process manager signature."""
+  return sunnylink_ready(params) and sunnylink_telemetry(params)
 
 def use_sunnylink_uploader_shim(started, params, CP: car.CarParams) -> bool:
   """Shim for use_sunnylink_uploader to match the process manager signature."""
@@ -168,7 +172,8 @@ procs = [
   # sunnylink <3
   DaemonProcess("manage_sunnylinkd", "openpilot.sunnypilot.sunnylink.athena.manage_sunnylinkd", "SunnylinkdPid", always_run),
   PythonProcess("sunnylink_registration_manager", "openpilot.sunnypilot.sunnylink.registration_manager", sunnylink_need_register_shim),
-  PythonProcess("statsd_sp", "openpilot.sunnypilot.sunnylink.statsd", and_(always_run, sunnylink_ready_shim)),
+  # always, as statsd: what it gathers without sunnylink's telemetry is dropped, not left waiting in the senders for later
+  PythonProcess("statsd_sp", "openpilot.sunnypilot.sunnylink.statsd", always_run),
 ]
 
 # sunnypilot
@@ -179,7 +184,7 @@ procs += [
   PythonProcess("modeld_warmup", "openpilot.sunnypilot.modeld_v2.warmup", only_offroad),
 
   # Backup
-  PythonProcess("backup_manager", "openpilot.sunnypilot.sunnylink.backups.manager", and_(only_offroad, sunnylink_ready_shim)),
+  PythonProcess("backup_manager", "openpilot.sunnypilot.sunnylink.backups.manager", and_(only_offroad, sunnylink_telemetry_shim)),
 
   # mapd
   NativeProcess("mapd", Paths.mapd_root(), ["bash", "-c", f"{MAPD_PATH} > /dev/null 2>&1"], mapd_ready),

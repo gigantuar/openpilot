@@ -16,8 +16,9 @@ def item(url: str, upload_id: str) -> athenad.UploadItem:
 class TestUploadQueue(OpenpilotTestCase):
   def setUp(self):
     self.params = Params()
-    # the process-wide name stays as athenad has it, whatever a test switches it to
+    # process-wide settings stay as athenad has them, whatever sunnylinkd switches them to
     self.enterContext(mock.patch.object(athenad.UploadQueueCache, "param", "AthenadUploadQueue"))
+    self.enterContext(mock.patch.object(athenad, "APPLY_DATA_CONTROLS", True))
     self.comma = item("https://comma.invalid/upload", "comma")
     self.sunnylink = item("https://sunnylink.invalid/upload", "sunnylink")
     self.params.put("AthenadUploadQueue", [asdict(self.comma)], block=True)

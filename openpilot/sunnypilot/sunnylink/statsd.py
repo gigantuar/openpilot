@@ -19,8 +19,10 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.utils import atomic_write
 from openpilot.common.version import get_build_metadata
+from openpilot.sunnypilot import data_controls
 from openpilot.system.loggerd.config import STATS_DIR_FILE_LIMIT, STATS_SOCKET, STATS_FLUSH_TIME_S
 from openpilot.sunnypilot.system.statsd import METRIC_TYPE, StatLogSP
+from openpilot.sunnypilot.sunnylink.utils import sunnylink_ready
 from openpilot.common.realtime import Ratekeeper
 
 STATSLOGSP = StatLogSP(intercept=False)
@@ -100,6 +102,11 @@ def sp_stats(end_event):
       rk.keep_time()
 
 
+def kept(params: Params) -> bool:
+  """sunnylink gets statistics only through its telemetry, gathered while it is ready for them"""
+  return sunnylink_ready(params) and data_controls.telemetry_enabled(params)
+
+
 def stats_main(end_event):
   comma_dongle_id = Params().get("DongleId")
   sunnylink_dongle_id = Params().get("SunnylinkDongleId")
@@ -171,6 +178,7 @@ def stats_main(end_event):
   idx = 0
   boot_uid = str(uuid.uuid4())[:8]
   last_flush_time = time.monotonic()
+  shared = data_controls.OnThroughout(Params(), kept)
   gauges = {}
   samples: dict[str, list[float]] = defaultdict(list)
   raws: dict = defaultdict()
@@ -178,6 +186,7 @@ def stats_main(end_event):
     while not end_event.is_set():
       started_prev = sm['deviceState'].started
       sm.update()
+      shared.check()
 
       # Update metrics
       while True:
@@ -239,15 +248,20 @@ def stats_main(end_event):
         samples.clear()
         last_flush_time = time.monotonic()
 
-        # check that we aren't filling up the drive
-        if len(os.listdir(STATS_DIR)) < STATS_DIR_FILE_LIMIT:
-          if len(result) > 0:
-            stats_path = os.path.join(STATS_DIR, f"{boot_uid}_{idx}")
-            with atomic_write(stats_path) as f:
-              f.write(result)
-            idx += 1
+        # kept only if gathered while the switch was on throughout
+        if shared.check():
+          # check that we aren't filling up the drive
+          if len(os.listdir(STATS_DIR)) < STATS_DIR_FILE_LIMIT:
+            if len(result) > 0:
+              stats_path = os.path.join(STATS_DIR, f"{boot_uid}_{idx}")
+              with atomic_write(stats_path) as f:
+                f.write(result)
+              idx += 1
+          else:
+            cloudlog.error("stats dir full")
         else:
-          cloudlog.error("stats dir full")
+          raws.clear()  # sent at every flush until replaced: none from this stretch goes later
+        shared.start()
   finally:
     sock.close()
     ctx.term()

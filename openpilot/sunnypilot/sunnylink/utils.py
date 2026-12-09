@@ -2,6 +2,7 @@ import base64
 import gzip
 import json
 import sys
+from openpilot.sunnypilot import data_controls
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi, UNREGISTERED_SUNNYLINK_DONGLE_ID
 from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.version import is_prebuilt
@@ -25,7 +26,13 @@ def sunnylink_ready(params=None) -> bool:
 
 def use_sunnylink_uploader(params) -> bool:
   """Check if the device is ready to use Sunnylink and the uploader is enabled."""
-  return not params.get_bool("NetworkMetered") and sunnylink_ready(params) and params.get_bool("EnableSunnylinkUploader")
+  return (not params.get_bool("NetworkMetered") and sunnylink_ready(params) and params.get_bool("EnableSunnylinkUploader") and
+          sunnylink_telemetry(params))
+
+
+def sunnylink_telemetry(params) -> bool:
+  """Whether sunnylink may receive anything but its settings service"""
+  return data_controls.telemetry_enabled(params)
 
 
 def sunnylink_need_register(params=None) -> bool:

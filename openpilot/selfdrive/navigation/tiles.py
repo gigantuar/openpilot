@@ -10,6 +10,7 @@ from openpilot.common.hardware import PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.selfdrive.navigation.pmtiles import HEADER_LENGTH
+from openpilot.sunnypilot import data_controls
 
 CACHE_LIMIT = 64 * 1024 * 1024
 MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
@@ -39,6 +40,8 @@ class RemoteTiles:
 
   def _fetch(self, offset: int, length: int) -> bytes:
     try:
+      if not data_controls.connect_enabled(Params()):
+        raise OSError("comma connect is off")  # map tiles come from comma's storage
       if time.time() >= self.expires - 60:  # noqa: TID251 - SAS expiry is a Unix timestamp
         response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
         response.raise_for_status()
