@@ -13,6 +13,7 @@ from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.data_controls import connect_enabled
 
 
 UNREGISTERED_DONGLE_ID = "UnregisteredDevice"
@@ -46,6 +47,8 @@ def register(show_spinner=False) -> str | None:
   if not public_key:
     dongle_id = UNREGISTERED_DONGLE_ID
     cloudlog.warning("missing public key")
+  elif dongle_id is None and not connect_enabled(params):
+    return UNREGISTERED_DONGLE_ID  # registering is a request to comma; a start-up with comma connect on registers
   elif dongle_id is None:
     if show_spinner:
       spinner = Spinner()

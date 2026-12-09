@@ -11,6 +11,7 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import along_path, local_meters
+from openpilot.sunnypilot import data_controls
 
 REROUTE_DISTANCE = 25
 MANEUVER_TRANSITION_THRESHOLD = 10
@@ -103,6 +104,9 @@ class RouteEngine:
 
     token = self.mapbox_token
     if self.api is not None:
+      if not data_controls.connect_enabled(Params()):  # routes come from comma's service
+        self.clear_route()  # not left showing the way to an earlier destination
+        return
       token = self.api.get_token()
 
     params = {
