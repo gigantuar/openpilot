@@ -1706,6 +1706,18 @@
           ]
         },
         {
+          "id": "owntracks",
+          "title": "Location reporting",
+          "description": "Report the car's position to your OwnTracks server while driving. The server is set up in /data/owntracks/config.toml on the device (over SSH); the file is created the first time this is turned on.",
+          "items": [
+            {
+              "key": "OwnTracksEnabled",
+              "widget": "toggle",
+              "title": "OwnTracks Location Reporting"
+            }
+          ]
+        },
+        {
           "id": "language",
           "title": "Language",
           "items": [
