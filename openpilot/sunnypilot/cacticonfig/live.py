@@ -13,8 +13,8 @@ from typing import Any
 
 from openpilot.cereal import messaging
 
-SERVICES = ("deviceState", "managerState")
-KEEP_INTERVAL = 1.  # s between copies of a service's message
+SERVICES = ("deviceState", "managerState", "selfdriveState", "selfdriveStateSP")
+POLL = 0.5  # s between looks: only the latest message of each service is taken
 STALE = 5.  # s after which a message no longer counts
 
 
@@ -36,11 +36,11 @@ class Live:
 
   def _run(self) -> None:
     sm = messaging.SubMaster(list(SERVICES))
-    while not self._stop.is_set():
-      sm.update(1000)
+    while not self._stop.wait(POLL):
+      sm.update(0)
       now = time.monotonic()
       for service in SERVICES:
-        if sm.updated[service] and now - self._latest.get(service, (-KEEP_INTERVAL, {}))[0] >= KEEP_INTERVAL:
+        if sm.updated[service]:
           self.put(service, sm[service].to_dict(), now)
 
   def put(self, service: str, message: dict[str, Any], now: float | None = None) -> None:

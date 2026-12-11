@@ -1,7 +1,7 @@
 # CactiConfig
 
-A web page served by the device itself, for looking at its settings and status from a browser on the same Wi-Fi
-network. Nothing goes through a server elsewhere: the browser talks to the device directly.
+A web page served by the device itself, for looking at its status and changing its settings from a browser on the
+same Wi-Fi network. Nothing goes through a server elsewhere: the browser talks to the device directly.
 
 It runs only while you run it. The manager never starts it, and nothing of it runs unless you start it.
 
@@ -43,13 +43,44 @@ request.
 - It answers only requests made to its own address, and refuses requests that another website makes a browser
   send.
 
-## What it shows
+## What it does
 
 - **Status:** the build and its update state, the device, its network, the car it has seen, which services are
   on, the alerts shown while parked, and openpilot's processes.
-- **All settings:** every saved value the build knows, with its type, flags, default and what is stored now. The
-  ones on the device's settings pages carry their title. Values that look like passwords or tokens are shown only
-  when asked for.
+- **Settings:** the device's own settings pages, drawn from the same list the device uses
+  (`sunnylink/settings_ui.json`), with each setting's title, description, choices and range. Then pages for what
+  that list leaves out: what the device shares with comma and with sunnylink, OwnTracks and the rsync backup, the
+  last two with their settings files.
+- **All values:** every saved value the build knows, with its type, flags, default and what is stored now. Values
+  that look like passwords or tokens are shown only when asked for, which is noted on the terminal. Any of them can
+  be changed or removed by hand.
+
+## Changing things
+
+Whoever has the token can change whatever someone with SSH could. What keeps a change from being made is when
+it is made, and whether the value fits:
+
+- **A setting on a settings page** follows the rules the device's list gives it: some only while offroad, some
+  not while openpilot is engaged, some only with a car that supports them or with another setting on. A setting
+  that can't be changed now says why. The value has to be one the setting offers: one of its choices, or a number
+  in its range and steps. The server checks all of this itself when a change arrives, whatever the page showed.
+  Turning on one of the three test modes (joystick, longitudinal maneuvers, lateral maneuvers) turns the other two
+  off, as on the device's own menu.
+- **Everything else changes only while offroad:** the sharing switches, the settings files, and values changed by
+  hand. To change them in the car, turn on Always Offroad first (Device page); that itself is refused while
+  openpilot is engaged or steering.
+- **By hand,** only the value's type is checked: a number has to be a number. Nothing checks that openpilot can use
+  the value, and the page asks before saving. Requests to the device (restart, power off, uninstall) aren't values
+  to set by hand.
+- **The sharing switches** take the same steps as on the device's screen: one that is turned on shares only what is
+  recorded from then on. sunnylink can be turned on here only after its terms were agreed to on the device.
+- **A settings file** is saved as the text it is, if it is valid TOML, and the page then says what the feature makes
+  of it. A password in a file is masked: saved with the mask in place, the stored password is kept. The mask stands
+  for the password only where the password goes: a file with it anywhere else isn't saved. Showing the password is
+  noted on the terminal.
+
+Every change is printed on the terminal that started CactiConfig, with the address it came from. Values that look
+like passwords or tokens are left out of that line.
 
 ## Files
 
@@ -58,8 +89,13 @@ request.
 | `__main__.py` | Starts the server and prints where to open it |
 | `server.py` | The web server and its checks |
 | `access.py` | The token and the sign-in |
-| `settings.py` | Every saved value, as stored |
-| `device.py` | What the status page shows |
-| `live.py` | The device's live messages, for the status page |
+| `settings.py` | Every saved value, as stored, and the device's settings list |
+| `rules.py` | The list's rules: whether one holds now, and in words what it would take |
+| `pages.py` | The settings pages as the browser gets them |
+| `changes.py` | Changing a setting, from a page or by hand |
+| `files.py` | The settings files of OwnTracks and the rsync backup |
+| `errors.py` | What the server answers a request it won't carry out |
+| `device.py` | What the status page shows, and whether the device is parked, driving or engaged |
+| `live.py` | The device's live messages: its readings, and whether openpilot is engaged |
 | `network.py` | The Wi-Fi address |
 | `web/` | The page: plain HTML, CSS and JavaScript, with nothing fetched from elsewhere |

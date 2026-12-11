@@ -6,7 +6,6 @@ See the LICENSE.md file in the root directory for more details.
 """
 import contextlib
 import datetime
-import http.client
 import io
 import json
 import os
@@ -24,14 +23,13 @@ from unittest import mock
 from openpilot.cereal import messaging
 from opendbc.car.structs import car
 from openpilot.common.basedir import BASEDIR
-from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot import data_controls
 from openpilot.sunnypilot.cacticonfig import __main__ as launcher
 from openpilot.sunnypilot.cacticonfig import access, device, network, server, settings
 from openpilot.sunnypilot.cacticonfig.live import STALE, Live
+from openpilot.sunnypilot.cacticonfig.tests.server_case import TOKEN, ServerTestCase
 
-TOKEN = "ABCDEFGH"
 DONGLE = "0123456789abcdef"
 
 
@@ -81,64 +79,6 @@ class TestAccess(unittest.TestCase):
       self.assertIsNone(self.access.sign_in("WRONG"))
       self.now += access.WINDOW / (access.MAX_FAILURES - 1)
     self.assertIsNotNone(self.access.sign_in(TOKEN))
-
-
-class Answer:
-  def __init__(self, response: http.client.HTTPResponse):
-    self.status = response.status
-    self.headers = response.headers
-    self.body = response.read()
-
-  @property
-  def text(self) -> str:
-    return self.body.decode()
-
-  @property
-  def json(self):
-    return json.loads(self.body)
-
-
-class ServerTestCase(OpenpilotTestCase):
-  def setUp(self):
-    super().setUp()
-    self.params = Params()
-    self.live = Live()
-    self.notes: list[str] = []
-    self.site = server.Site(self.params, self.live, access.Access(TOKEN), note=self.notes.append)
-    self.server = server.Server("127.0.0.1", 0, self.site)
-    self.port = self.server.server_address[1]
-    thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-    thread.start()
-    self.addCleanup(self._stop, thread)
-
-  def _stop(self, thread):
-    self.server.shutdown()
-    self.server.server_close()
-    thread.join(5)
-
-  def request(self, method: str, path: str, *, session: str | None = None, host: str | None = None, origin: str | None = None,
-              body: str | None = None, length: int | None = None) -> Answer:
-    conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-    self.addCleanup(conn.close)
-    conn.putrequest(method, path, skip_host=True)
-    conn.putheader("Host", f"127.0.0.1:{self.port}" if host is None else host)
-    if session is not None:
-      conn.putheader("Cookie", f"{server.COOKIE}={session}")
-    if origin is not None:
-      conn.putheader("Origin", origin)
-    data = (body or "").encode()
-    if method == "POST":
-      conn.putheader("Content-Length", str(len(data) if length is None else length))
-    conn.endheaders(data if method == "POST" else None)
-    return Answer(conn.getresponse())
-
-  def get(self, path, **kwargs) -> Answer:
-    return self.request("GET", path, **kwargs)
-
-  def sign_in(self) -> str:
-    answer = self.get(f"/?token={TOKEN}")
-    self.assertEqual(answer.status, 303)
-    return SimpleCookie(answer.headers["Set-Cookie"])[server.COOKIE].value
 
 
 class TestSignIn(ServerTestCase):
@@ -248,7 +188,8 @@ class TestRequests(ServerTestCase):
     session = self.sign_in()
     for path in ("/api/", "/api/nothing", "/api/settings/NoSuchSetting", "/api/settings/", "/api/settings/DongleId/more", "/nothing"):
       self.assertEqual(self.get(path, session=session).status, 404, path)
-    self.assertEqual(self.request("POST", "/api/settings/DongleId", session=session, body="x").status, 404)
+    for path in ("/api/nothing", "/api/overview", "/api/files/nothing", "/static/app.js", "/"):
+      self.assertEqual(self.post(path, {"value": 1}, session=session).status, 404, path)
 
   def test_a_browser_that_went_away_is_nothing_to_report(self):
     said = io.StringIO()
@@ -324,7 +265,16 @@ class TestSettings(ServerTestCase):
     self.assertNotIn("a-secret-value", listing.text)
     entry = next(s for s in listing.json["settings"] if s["key"] == "AccessToken")
     self.assertEqual((entry["sensitive"], entry["set"], entry["preview"]), (True, True, ""))
-    self.assertEqual(self.get("/api/settings/AccessToken", session=session).json["value"], "a-secret-value")
+    one = self.get("/api/settings/AccessToken", session=session)
+    self.assertEqual((one.json["value"], one.json["hidden"], one.json["size"]), ("", True, 14))  # and comes only when asked for
+    self.assertNotIn("a-secret-value", one.text)
+    self.assertEqual(len(self.notes), 1)  # the sign-in
+    asked = self.get("/api/settings/AccessToken?reveal", session=session).json
+    self.assertEqual((asked["value"], asked["hidden"]), ("a-secret-value", False))
+    assert self.notes[-1].endswith("127.0.0.1  AccessToken: value shown")
+    plain = self.get("/api/settings/DongleId?reveal", session=session).json  # nothing to note for a value that isn't one
+    self.assertEqual((plain["hidden"], len(self.notes)), (False, 2))
+    self.assertEqual(self.get("/api/settings/AccessToken?reveal").status, 401)
     self.assertEqual([key for key in ("AccessToken", "SecOCKey", "AssistNowToken", "GithubSshKeys", "DongleId") if settings.sensitive(key)],
                      ["AccessToken", "SecOCKey", "AssistNowToken"])
 
@@ -354,6 +304,13 @@ class TestSettings(ServerTestCase):
     unset = detail("GitCommit")
     self.assertEqual((unset["set"], unset["value"], unset["default"]), (False, "", None))
 
+  def test_a_list_that_cant_be_read_is_read_again(self):
+    settings._schema.cache_clear()
+    self.addCleanup(settings._schema.cache_clear)
+    with mock.patch("openpilot.sunnypilot.sunnylink.tools.generate_settings_schema.generate_schema", side_effect=OSError("unreadable")):
+      self.assertEqual(settings.schema(), {})
+    assert settings.schema()["panels"]
+
   def test_the_flags_come_from_the_builds_own_list(self):
     self.assertEqual(set(settings._flags()), {key.decode() for key in self.params.all_keys()})
     with mock.patch.object(settings, "KEYS_FILE", settings.KEYS_FILE.with_name("no-such-file")):
@@ -372,17 +329,32 @@ class TestStatus(ServerTestCase):
   def test_the_page_gets_every_part(self):
     overview = self.get("/api/overview", session=self.sign_in()).json
     self.assertEqual([s["title"] for s in overview["sections"]], ["Software", "Device", "Network", "Car", "Services"])
-    self.assertEqual(overview["state"], {"offroad": False, "known": False, "always_offroad": False})
+    self.assertEqual(overview["state"], {"offroad": True, "known": False, "always_offroad": False, "engaged": False})
     self.assertEqual((overview["alerts"], overview["processes"]), ([], None))
     self.assertEqual(self.rows("Network")["Address"], (self.site.address, ""))
 
   def test_parked_or_driving(self):
-    self.assertEqual(device.state(self.params), {"offroad": False, "known": False, "always_offroad": False})
-    self.params.put_bool("IsOffroad", True, block=True)
-    self.assertEqual(device.state(self.params), {"offroad": True, "known": True, "always_offroad": False})
-    self.params.put_bool("IsOffroad", False, block=True)
+    def now(**changed):
+      self.assertEqual(device.state(self.params, self.live), {"offroad": False, "known": True, "always_offroad": False, "engaged": False} | changed)
+
+    now(offroad=True, known=False)  # openpilot isn't running: nothing is driving
+    self.live.put("managerState", {"processes": []})
+    now(known=False, engaged=True)  # it is running and hasn't said yet: taken as driving
+    self.offroad()
+    now(offroad=True)
     self.params.put_bool("OffroadMode", True, block=True)
-    self.assertEqual(device.state(self.params), {"offroad": False, "known": True, "always_offroad": True})
+    now(offroad=True, always_offroad=True)
+    self.params.remove("OffroadMode")
+    self.params.put_bool("IsOffroad", False, block=True)
+    now(engaged=True)  # driving, and no word from openpilot: taken as engaged
+    self.onroad()
+    now()
+    self.onroad(engaged=True)
+    now(engaged=True)
+    self.onroad(steering=True)  # steering alone counts, as on the device's own menus
+    now(engaged=True)
+    self.offroad()
+    now(offroad=True)  # parked: what was last heard no longer matters
 
   def test_the_build(self):
     self.assertEqual(self.rows("Software")["Commit"], ("", ""))

@@ -59,10 +59,25 @@ def _flags() -> dict[str, list[str]]:
   return {key: [FLAGS[flag] for flag in flags.replace(" ", "").split("|") if flag in FLAGS] for key, flags in entries}
 
 
-def _items(node: Any, page: str, found: dict[str, dict[str, str]]) -> None:
+@cache
+def _schema() -> dict[str, Any]:
+  from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
+  return generate_schema()
+
+
+def schema() -> dict[str, Any]:
+  """The device's own settings list, the one its settings pages are drawn from. Read once: don't change it.
+  Empty while it can't be read: the next look tries again."""
+  try:
+    return _schema()
+  except Exception:
+    return {}
+
+
+def _items(node: Any, page: str, found: dict[str, dict[str, Any]]) -> None:
   if isinstance(node, dict):
     if "key" in node and "widget" in node:
-      found.setdefault(node["key"], {"title": node.get("title", ""), "description": node.get("description", ""), "page": page})
+      found.setdefault(node["key"], {"title": node.get("title", ""), "description": node.get("description", ""), "page": page, "item": node})
     for child in node.values():
       _items(child, page, found)
   elif isinstance(node, list):
@@ -71,20 +86,32 @@ def _items(node: Any, page: str, found: dict[str, dict[str, str]]) -> None:
 
 
 @cache
-def listed() -> dict[str, dict[str, str]]:
-  """The settings the device's own list describes (the one its settings pages are drawn from): title,
-  description and page for each."""
-  from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
-  found: dict[str, dict[str, str]] = {}
-  try:
-    schema = generate_schema()
-    for panel in schema.get("panels", []):
-      _items(panel, panel.get("label", ""), found)
-    for brand, sections in (schema.get("vehicle_settings") or {}).items():
-      _items(sections, f"Vehicle ({brand})", found)
-  except Exception:
-    return {}
+def _listed() -> dict[str, dict[str, Any]]:
+  found: dict[str, dict[str, Any]] = {}
+  for panel in schema().get("panels", []):
+    _items(panel, panel.get("label", ""), found)
+  for brand, sections in (schema().get("vehicle_settings") or {}).items():
+    _items(sections, f"Vehicle ({brand})", found)
   return found
+
+
+@cache
+def listed() -> dict[str, dict[str, str]]:
+  """The settings the device's list describes: title, description and page for each."""
+  return {key: {name: entry[name] for name in ("title", "description", "page")} for key, entry in _listed().items()}
+
+
+@cache
+def choices() -> dict[str, dict[Any, str]]:
+  """The names of each listed setting's choices, by value."""
+  return {key: {option["value"]: str(option.get("label", option["value"])) for option in entry["item"]["options"]}
+          for key, entry in _listed().items() if entry["item"].get("options")}
+
+
+def listed_item(key: str) -> dict[str, Any] | None:
+  """A setting's entry in the device's list, as it is written there."""
+  entry = _listed().get(key)
+  return entry["item"] if entry else None
 
 
 def stored(params: Params, key: str) -> bytes | None:
@@ -176,8 +203,9 @@ def summary(params: Params) -> list[dict[str, Any]]:
   return entries
 
 
-def detail(params: Params, key: str) -> dict[str, Any]:
-  """One setting with its whole value, sensitive or not."""
+def detail(params: Params, key: str, reveal: bool = False) -> dict[str, Any]:
+  """One setting with its whole value. A sensitive one's value only when asked for."""
   entry, kind, raw = _describe(params, key)
-  text, form, cut = render(key, kind, raw) if raw is not None else ("", "text", False)
-  return {**entry, "value": text, "form": form, "cut": cut}
+  hidden = entry["sensitive"] and raw is not None and not reveal
+  text, form, cut = render(key, kind, raw) if raw is not None and not hidden else ("", "text", False)
+  return {**entry, "value": text, "form": form, "cut": cut, "hidden": hidden}

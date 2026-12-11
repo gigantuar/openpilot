@@ -7,7 +7,10 @@ const main = document.getElementById("main");
 const badge = document.getElementById("state");
 const lost = document.getElementById("lost");
 const dialog = document.getElementById("detail");
-const REFRESH = 3000;  // ms between looks at the device's status
+const askDialog = document.getElementById("ask");
+const notice = document.getElementById("notice");
+const REFRESH = 3000;  // ms between looks at the device
+const NOTICE = 6000;  // ms a message stays up
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -25,8 +28,10 @@ function h(tag, attrs, ...children) {
 
 class SignedOut extends Error {}
 
-async function api(path) {
-  const answer = await fetch(path, {credentials: "same-origin"});
+async function api(path, change) {
+  // with `change`, a change to make there; without, a look
+  const options = change === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(change)};
+  const answer = await fetch(path, {credentials: "same-origin", ...options});
   if (answer.status === 401) {  // the server was restarted: its token and this sign-in are gone
     location.assign("/login");
     throw new SignedOut();
@@ -34,6 +39,33 @@ async function api(path) {
   const data = await answer.json();
   if (!answer.ok) throw new Error(data.error || answer.statusText);
   return data;
+}
+
+let noticeTimer = 0;
+
+function say(text, tone) {
+  notice.textContent = text;
+  notice.className = `notice ${tone || ""}`;
+  notice.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => { notice.hidden = true; }, NOTICE);
+}
+
+function failed(e, what) {
+  if (!(e instanceof SignedOut)) say(e instanceof TypeError ? `${what}: no answer from the device.` : `${what}: ${e.message}`, "bad");
+}
+
+function ask(title, text, yes) {
+  // a question to agree to before a change is made
+  return new Promise(resolve => {
+    const done = answer => { askDialog.onclose = null; askDialog.close(); resolve(answer); };
+    askDialog.replaceChildren(
+      h("h2", null, title),
+      h("p", null, text),
+      h("div", {class: "buttons"}, h("button", {onclick: () => done(false)}, "Cancel"), h("button", {class: "primary", onclick: () => done(true)}, yes)));
+    askDialog.onclose = () => resolve(false);  // Escape
+    askDialog.showModal();
+  });
 }
 
 function size(bytes) {
@@ -50,7 +82,7 @@ let processesOpen = false;
 function showState(state) {
   const [text, tone] = !state.known ? ["openpilot isn't running", "dim"]
     : state.always_offroad ? ["Always Offroad", "warn"]
-    : state.offroad ? ["Offroad", "ok"] : ["Onroad", "warn"];
+    : state.offroad ? ["Offroad", "ok"] : state.engaged ? ["Onroad, engaged", "bad"] : ["Onroad", "warn"];
   badge.textContent = text;
   badge.className = `badge ${tone}`;
   badge.hidden = false;
@@ -132,6 +164,7 @@ async function refresh() {
     lost.hidden = true;
     showState(overview.state);
     if (view === "status") renderStatus();
+    if (view === "settings") loadPages(false);
   } catch (e) {
     if (e instanceof SignedOut) return;
     lost.textContent = e instanceof TypeError ? "No answer from the device. Trying again…" : `The device answered with an error: ${e.message}`;
@@ -139,7 +172,189 @@ async function refresh() {
   }
 }
 
-// ---- all settings ----
+// ---- settings pages ----
+// The device sends each page ready: every setting with its value, whether it can be changed now and why not.
+// A change goes to the device, which checks it again; then the pages are read anew.
+
+let pagesModel = null;
+let pagesSeen = "";  // the pages as last drawn, to draw again only when something changed
+let pageId = "";
+const fileBlocks = new Map();  // each settings file's editor, kept while the pages around it are redrawn
+
+function typing() {
+  // a redraw would take the list or the text from under the user's hands
+  const el = document.activeElement;
+  if (askDialog.open || dialog.open) return true;
+  return main.contains(el) && (el.tagName === "SELECT" || el.tagName === "TEXTAREA" || (el.tagName === "INPUT" && el.type !== "checkbox"));
+}
+
+async function loadPages(now) {
+  // `now`: after a change of our own, drawn whatever the user is doing
+  let model;
+  try {
+    model = await api("/api/pages");
+  } catch (e) {
+    if (pagesModel === null && !(e instanceof SignedOut) && view === "settings") {
+      main.replaceChildren(h("p", {class: "alert bad"}, `The settings couldn't be read: ${e.message}`));
+    }
+    return;
+  }
+  const seen = JSON.stringify(model);
+  if (view !== "settings" || (!now && (seen === pagesSeen || typing()))) return;
+  pagesModel = model;
+  pagesSeen = seen;
+  showState(model.state);
+  renderPages();
+}
+
+async function change(item, value) {
+  const question = item.widget === "toggle" ? item.confirm[value ? "on" : "off"] : "";
+  if (question && !(await ask(`Turn ${value ? "on" : "off"} “${item.title}”?`, question, value ? "Turn on" : "Turn off"))) {
+    renderPages();
+    return;
+  }
+  try {
+    await api(item.path, {value});
+  } catch (e) {
+    failed(e, item.title);
+  }
+  await loadPages(true);
+  const control = main.querySelector(`[data-path="${CSS.escape(item.path)}"]`);
+  if (control) control.focus();
+}
+
+function control(item) {
+  const common = {"data-path": item.path, "aria-label": item.title, disabled: !item.enabled};
+  if (item.widget === "toggle") {
+    return h("input", {...common, type: "checkbox", class: "switch", checked: item.value, onchange: e => change(item, e.target.checked)});
+  }
+  if (item.widget === "choice") {
+    const options = item.options.map((option, i) => h("option", {value: String(i), selected: i === item.selected, disabled: option.reasons.length > 0},
+      option.reasons.length ? `${option.label} (${option.reasons.join("; ")})` : option.label));
+    if (item.selected === null) {
+      options.unshift(h("option", {value: "", selected: true, disabled: true}, item.value === null ? "not set" : `${item.value} (not one of the choices)`));
+    }
+    return h("select", {...common, onchange: e => change(item, item.options[Number(e.target.value)].value)}, options);
+  }
+  if (item.widget === "number") {
+    const input = h("input", {...common, type: "number", min: item.min, max: item.max, step: item.step, value: item.value,
+      onchange: e => { if (Number.isNaN(e.target.valueAsNumber)) renderPages(); else change(item, e.target.valueAsNumber); }});
+    return h("span", {class: "number"}, input, item.unit ? h("span", {class: "dim"}, item.unit) : null);
+  }
+  return h("span", {class: "mono"}, item.value || "—");
+}
+
+function settingRow(item, sub) {
+  const why = item.reasons.length ? (item.available ? "Can't be changed now: " : "Doesn't apply: ") + item.reasons.join("; ") + "." : "";
+  const range = item.widget === "number" ? `${item.min} to ${item.max}${item.default === null ? "" : `, default ${item.default}`}.` : "";
+  const isValue = item.path.startsWith("/api/settings/");
+  return [
+    h("div", {class: `setting${sub ? " sub" : ""}${item.available ? "" : " off"}`},
+      h("div", {class: "about"},
+        h("div", {class: "name"}, item.title, isValue ? h("button", {class: "key mono", title: "Show the stored value", onclick: () => openDetail(item.key)}, item.key) : null),
+        item.description ? h("p", {class: "dim"}, item.description) : null,
+        item.details ? h("p", {class: "dim"}, item.details) : null,
+        range ? h("p", {class: "dim"}, range) : null,
+        item.notes.map(note => h("p", {class: "dim"}, note)),
+        why ? h("p", {class: item.available ? "warn" : "dim"}, why) : null),
+      h("div", {class: "control"}, control(item))),
+    item.items.map(child => settingRow(child, true)),
+  ];
+}
+
+// -- a settings file --
+
+async function loadFile(block, reveal) {
+  let file;
+  try {
+    file = await api(`/api/files/${block.id}${reveal ? "?reveal" : ""}`);
+  } catch (e) {
+    if (!(e instanceof SignedOut)) block.el.replaceChildren(h("p", {class: "alert bad"}, `The file couldn't be read: ${e.message}`));
+    return;
+  }
+  block.file = file;
+  block.dirty = false;
+  drawFile(block);
+}
+
+async function saveFile(block, text) {
+  try {
+    await api(`/api/files/${block.id}`, {text});
+  } catch (e) {
+    failed(e, block.file.title);
+    return;
+  }
+  say("Saved.", "ok");
+  await loadFile(block, !block.file.masked && block.file.secret);
+  loadPages(true);
+}
+
+function drawFile(block) {
+  const file = block.file;
+  if (!file) return;
+  const locked = block.reasons.length > 0;
+  const top = [
+    h("p", {class: "mono dim"}, file.path),
+    h("p", {class: file.tone}, file.verdict),
+    locked ? h("p", {class: "warn"}, `Can't be changed now: ${block.reasons.join("; ")}.`) : null,
+  ];
+  if (file.text === null) {  // masking wouldn't hide its password: shown only when asked for
+    block.el.replaceChildren(...top.filter(Boolean),
+      h("p", {class: "dim"}, "The file is shown only when asked for: it holds a password."),
+      h("button", {onclick: () => loadFile(block, true)}, "Show the file"));
+    return;
+  }
+  const area = h("textarea", {spellcheck: "false", autocapitalize: "off", autocomplete: "off", rows: String(Math.min(32, file.text.split("\n").length + 1)),
+    readonly: locked, "aria-label": `${file.title}'s settings file`, oninput: () => { block.dirty = true; save.disabled = false; undo.disabled = false; }});
+  area.value = file.text;
+  const save = h("button", {class: "primary", disabled: true, onclick: () => saveFile(block, area.value)}, file.exists ? "Save" : "Create the file");
+  if (!file.exists && !locked) save.disabled = false;
+  const undo = h("button", {disabled: true, onclick: () => loadFile(block, !file.masked && file.secret)}, "Undo changes");
+  const reveal = file.masked ? h("button", {onclick: async () => {
+    if (!block.dirty || await ask("Show the password?", "The file is read again from the device: the changes typed here are lost.", "Show it")) loadFile(block, true);
+  }}, "Show the password") : null;
+  block.el.replaceChildren(...[
+    ...top,
+    area,
+    file.masked ? h("p", {class: "dim"}, "The password is masked. Saved as it is, the stored password is kept; typed over, the new one is saved.") : null,
+    locked ? null : h("div", {class: "buttons"}, save, undo, reveal),
+  ].filter(Boolean));
+}
+
+function fileBlock(ref) {
+  let block = fileBlocks.get(ref.id);
+  if (!block) {
+    block = {id: ref.id, el: h("div", {class: "file"}, h("p", {class: "dim"}, "Loading…")), file: null, dirty: false, reasons: ref.reasons};
+    fileBlocks.set(ref.id, block);
+    loadFile(block, false);
+  } else if (block.reasons.join() !== ref.reasons.join()) {
+    block.reasons = ref.reasons;
+    if (!block.dirty) drawFile(block);
+  }
+  return block.el;
+}
+
+function renderPages() {
+  if (!pagesModel) {
+    main.replaceChildren(h("p", {class: "dim"}, "Loading…"));
+    return;
+  }
+  const page = pagesModel.pages.find(p => p.id === pageId) || pagesModel.pages[0];
+  const sections = page.sections.map(section => h("section", {class: `card${section.available ? "" : " off"}`},
+    section.title ? h("h2", null, section.title) : null,
+    section.description ? h("p", {class: "dim"}, section.description) : null,
+    section.rows ? h("dl", null, section.rows.map(row => [h("dt", null, row.label), h("dd", {class: row.tone}, row.value || "—")])) : null,
+    section.items.map(item => settingRow(item, false)),
+    section.groups.map(group => h("div", {class: "group"}, h("h3", null, group.title), group.items.map(item => settingRow(item, false)))),
+    section.file ? fileBlock(section.file) : null));
+  main.replaceChildren(h("div", {class: "pages"},
+    h("nav", {class: "side", "aria-label": "Settings pages"}, pagesModel.pages.map(p =>
+      h("a", {href: `#settings/${p.id}`, "aria-current": p.id === page.id ? "page" : null}, p.label))),
+    h("div", {class: "page"}, h("h1", null, page.label), page.description ? h("p", {class: "dim"}, page.description) : null, sections)));
+}
+
+// ---- all values ----
+// Every saved value the build knows, as stored. One can be changed by hand here: only its type is checked.
 
 let settings = null;
 let settingRows = [];
@@ -204,13 +419,44 @@ async function loadSettings() {
     main.replaceChildren(h("p", {class: "alert bad"}, `The settings couldn't be read: ${e.message}`));
     return;
   }
-  if (view === "settings") renderSettings();
+  if (view === "all") renderSettings();
 }
 
-async function openDetail(key) {
+function byHand(s, shown) {
+  // changing a stored value as text: the device checks only that it fits the value's type
+  if (!s.editable) return h("p", {class: "dim"}, `Can't be changed by hand now: ${s.reasons.join("; ")}.`);
+  const hints = {bool: "1 or 0", int: "a whole number", float: "a number", time: "a date and time, like 2026-01-31T12:00:00", json: "JSON: a list or an object",
+                 string: "text", bytes: "text"};
+  const area = h("textarea", {spellcheck: "false", autocapitalize: "off", autocomplete: "off", rows: "4", "aria-label": "New value",
+                              placeholder: `The new value: ${hints[s.type] || "text"}`});
+  area.value = shown && s.set && (s.form === "text" || s.form === "json") ? s.value : "";
+  const warning = "It is saved as given: nothing checks that openpilot can use it." + (s.caution ? ` ${s.caution}` : "");
+  const send = async (what, title, yes) => {
+    if (!(await ask(title, warning, yes))) return;
+    try {
+      await api(`/api/settings/${encodeURIComponent(s.key)}`, what);
+    } catch (e) {
+      failed(e, s.key);
+      return;
+    }
+    say(`${s.key} ${what.remove ? "removed" : "saved"}.`, "ok");
+    if (view === "all") loadSettings();
+    if (view === "settings") loadPages(true);
+    openDetail(s.key);
+  };
+  const form = h("div", {class: "by-hand", hidden: true},
+    s.caution ? h("p", {class: "warn"}, s.caution) : null,
+    area,
+    h("div", {class: "buttons"},
+      h("button", {class: "primary", onclick: () => send({text: area.value}, `Save ${s.key}?`, "Save")}, "Save"),
+      s.set ? h("button", {onclick: () => send({remove: true}, `Remove ${s.key}?`, "Remove")}, s.default === null ? "Remove" : `Remove (back to the default, ${s.default})`) : null));
+  return [h("button", {onclick: e => { e.target.hidden = true; form.hidden = false; area.focus(); }}, "Change by hand"), form];
+}
+
+async function openDetail(key, reveal) {
   let s;
   try {
-    s = await api(`/api/settings/${encodeURIComponent(key)}`);
+    s = await api(`/api/settings/${encodeURIComponent(key)}${reveal ? "?reveal" : ""}`);
   } catch (e) {
     if (e instanceof SignedOut) return;
     s = {key, error: e.message};
@@ -218,7 +464,7 @@ async function openDetail(key) {
   const close = h("button", {onclick: () => dialog.close()}, "Close");
   if (s.error) {
     dialog.replaceChildren(h("h2", {class: "mono"}, key), h("p", {class: "alert bad"}, s.error), close);
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     return;
   }
   const notes = {
@@ -226,14 +472,16 @@ async function openDetail(key) {
     message: "A stored message, shown as text.",
     hex: s.cut ? `Not text: the first of its ${size(s.size)}, as hex.` : "Not text: shown as hex.",
   };
+  const edit = h("div", null, byHand(s, !s.hidden));
   let value;
   if (!s.set) {
     value = h("p", {class: "dim"}, "Not set.");
   } else if (s.size === 0) {
     value = h("p", {class: "dim"}, "Set, and empty.");
   } else {
-    const shown = [h("pre", {class: "value"}, s.value), notes[s.form] ? h("p", {class: "dim"}, notes[s.form]) : null];
-    value = h("div", null, s.sensitive ? h("button", {onclick: e => e.target.replaceWith(...shown.filter(Boolean))}, "Show the value") : shown);
+    // a value that looks like a password or a token comes only when asked for, and the device's terminal notes it
+    value = h("div", null, s.hidden ? h("button", {onclick: () => openDetail(key, true)}, "Show the value")
+      : [h("pre", {class: "value"}, s.value), notes[s.form] ? h("p", {class: "dim"}, notes[s.form]) : null]);
   }
   dialog.replaceChildren(
     h("h2", {class: "mono"}, s.key),
@@ -245,8 +493,9 @@ async function openDetail(key) {
       h("dt", null, "Default"), h("dd", {class: "mono"}, s.default === null ? "none" : s.default),
       h("dt", null, "Stored"), h("dd", null, s.set ? size(s.size) : "not set")),
     value,
+    edit,
     close);
-  dialog.showModal();
+  if (!dialog.open) dialog.showModal();
 }
 
 dialog.addEventListener("click", e => { if (e.target === dialog) dialog.close(); });  // a click outside it
@@ -256,11 +505,16 @@ dialog.addEventListener("click", e => { if (e.target === dialog) dialog.close();
 let view = "";
 
 function route() {
-  view = location.hash === "#settings" ? "settings" : "status";
-  for (const link of document.querySelectorAll("nav a")) {
+  const [name, id] = location.hash.slice(1).split("/");
+  view = name === "settings" || name === "all" ? name : "status";
+  for (const link of document.querySelectorAll("header nav a")) {
     link.toggleAttribute("aria-current", link.getAttribute("href") === `#${view}`);
   }
   if (view === "settings") {
+    pageId = id || pageId;
+    renderPages();
+    loadPages(true);
+  } else if (view === "all") {
     renderSettings();
     loadSettings();
   } else {
