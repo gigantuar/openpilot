@@ -334,6 +334,223 @@ function fileBlock(ref) {
   return block.el;
 }
 
+// -- models and maps: parts of a page that are read on their own, and more often while something downloads --
+
+const BUSY_REFRESH = 1000;  // ms between looks while a download runs
+const LOOKS_AFTER = 8;  // looks after something was asked for: what openpilot makes of it shows a little later
+const blocks = new Map();
+const openFolders = new Set(["Favorites"]);
+let modelFilter = "";
+
+function megabytes(bytes) {
+  return bytes < 1e9 ? `${(bytes / 1e6).toFixed(1)} MB` : `${(bytes / 1e9).toFixed(2)} GB`;
+}
+
+async function act(block, path, data, question) {
+  // one of a block's buttons: asked first if it has a question, then sent, then the block is read anew.
+  // Resolves to whether the device took it
+  if (question && !(await ask(...question))) return false;
+  let taken = true;
+  try {
+    await api(path, data || {});
+    block.looks = LOOKS_AFTER;
+  } catch (e) {
+    failed(e, block.id === "models" ? "Models" : "Maps");
+    taken = false;
+  }
+  loadBlock(block, true);
+  return taken;
+}
+
+async function loadBlock(block, now) {
+  clearTimeout(block.timer);
+  let again = true;  // a look that failed is tried again
+  try {
+    block.data = await api(`/api/${block.id}`);
+    (block.id === "models" ? drawModels : drawMaps)(block, now);
+    again = Boolean(block.id === "models" ? block.data.download || block.data.requested || block.data.clearing
+      : block.data.downloading || block.data.asked || block.data.deleting);
+  } catch (e) {
+    if (e instanceof SignedOut) return;
+    if (block.data === null) block.top.replaceChildren(h("p", {class: "alert bad"}, `Couldn't be read: ${e.message}`));
+  }
+  if (block.looks > 0) {
+    block.looks -= 1;
+    again = true;
+  }
+  clearTimeout(block.timer);
+  // while the page is out of sight nothing is read: coming back to it reads the blocks again
+  if (again) block.timer = setTimeout(() => { if (block.el.isConnected && !document.hidden) loadBlock(block, false); }, BUSY_REFRESH);
+}
+
+function blockFor(id) {
+  let block = blocks.get(id);
+  if (!block) {
+    block = {id, data: null, timer: 0, looks: 0, listSeen: "", regions: null, choosing: false,
+             top: h("div", null, h("p", {class: "dim"}, "Loading…")), list: h("div", null)};
+    block.el = h("section", {class: "card block"}, block.top, block.list);
+    blocks.set(id, block);
+  }
+  loadBlock(block, false);
+  return block.el;
+}
+
+function locked(data) {
+  return data.reasons.length ? h("p", {class: "warn"}, `Can't be changed now: ${data.reasons.join("; ")}.`) : null;
+}
+
+// models
+
+function modelRow(block, model, off) {
+  const star = h("button", {class: `star${model.favorite ? " on" : ""}`, title: model.favorite ? "Remove from the favorites" : "Add to the favorites",
+    "aria-label": `Favorite: ${model.name}`, "aria-pressed": String(model.favorite),
+    onclick: () => act(block, "/api/models/favorite", {ref: model.ref, on: !model.favorite})}, model.favorite ? "★" : "☆");
+  const use = model.chosen ? h("span", {class: "ok"}, "chosen")
+    : h("button", {disabled: off, onclick: () => act(block, "/api/models/choose", {ref: model.ref},
+        [`Use “${model.name}”?`, "It is downloaded if it isn't on the device yet, then used from the next drive.", "Use it"])}, "Use");
+  return h("div", {class: "model", "data-name": model.name.toLowerCase()},
+    star, h("span", {class: "name"}, model.name), h("span", {class: "dim extra"}, `${model.runner}, generation ${model.generation}`), use);
+}
+
+function filterModels(block) {
+  const words = modelFilter.toLowerCase().split(/\s+/).filter(Boolean);
+  for (const row of block.list.querySelectorAll(".model[data-name]")) {
+    row.hidden = !words.every(word => row.dataset.name.includes(word));
+  }
+  for (const folder of block.list.querySelectorAll("details")) {
+    folder.hidden = ![...folder.querySelectorAll(".model")].some(row => !row.hidden);
+    if (words.length) folder.open = true; else folder.open = openFolders.has(folder.dataset.folder);
+  }
+}
+
+function drawModels(block, now) {
+  const data = block.data;
+  const off = data.reasons.length > 0;
+  const download = data.download;
+  const working = Boolean(download && download.state !== "failed") || data.requested;
+  let progress = null;
+  if (download && download.state === "failed") {
+    progress = h("p", {class: "bad"}, `The download of “${download.name}” failed. Choose it again to retry.`);
+  } else if (download) {
+    const speed = download.state === "downloading" ? (download.speed > 0 ? `, ${(download.speed / 1048576).toFixed(1)} MB/s` : "") : "";
+    progress = h("div", {class: "progress"},
+      h("p", null, `${download.state[0].toUpperCase()}${download.state.slice(1)} “${download.name}”: ${download.percent.toFixed(1)} %${speed}`),
+      h("progress", {max: "100", value: String(download.percent)}));
+  } else if (data.requested) {
+    progress = h("p", {class: "dim"}, "Asked for. The download starts within a few seconds.");
+  }
+  block.top.replaceChildren(...[
+    h("h2", null, "Driving model"),
+    h("dl", null, data.sources.map(source => [h("dt", null, data.sources.length > 1 ? source.label : "In use"), h("dd", null, source.chosen)])),
+    locked(data),
+    progress,
+    h("div", {class: "buttons"},
+      working ? h("button", {disabled: off, onclick: () => act(block, "/api/models/cancel")}, "Cancel the download") : null,
+      h("button", {disabled: off || working, onclick: () => act(block, "/api/models/refresh").then(taken => { if (taken) say("Asked. The lists are read anew within a few seconds.", "ok"); })},
+        "Read the lists anew"),
+      h("button", {disabled: off || working || data.clearing, onclick: () => act(block, "/api/models/clear", {},
+        ["Clear the model cache?", "Every downloaded model but the ones chosen is deleted from the device.", "Clear it"])},
+        data.clearing ? "Clearing…" : `Clear the cache (${megabytes(data.cache)})`)),
+  ].filter(Boolean));
+
+  const seen = JSON.stringify([data.sources, off, working]);
+  if (seen === block.listSeen || (!now && block.list.contains(document.activeElement) && document.activeElement.tagName === "INPUT")) return;
+  block.listSeen = seen;
+  const parts = [];
+  if (data.sources.some(source => source.folders.length)) {
+    parts.push(h("input", {type: "search", placeholder: "Search the models", "aria-label": "Search the models", value: modelFilter,
+      oninput: e => { modelFilter = e.target.value; filterModels(block); }}));
+  } else {
+    parts.push(h("p", {class: "dim"}, "No list of models yet. The device reads it from the internet while offroad."));
+  }
+  for (const source of data.sources) {
+    if (data.sources.length > 1) parts.push(h("h3", null, source.label));
+    parts.push(h("div", {class: "model"}, h("span", {class: "star"}), h("span", {class: "name"}, source.default.name),
+      source.default.chosen ? h("span", {class: "ok"}, "chosen")
+        : h("button", {disabled: off || working, onclick: () => act(block, "/api/models/default", {source: source.id},
+            [`Go back to “${source.default.name}”?`, "The model that comes with this build is used from the next drive.", "Use it"])}, "Use")));
+    const favorites = source.folders.flatMap(folder => folder.models).filter(model => model.favorite);
+    const folders = favorites.length ? [{name: "Favorites", models: favorites}, ...source.folders] : source.folders;
+    for (const folder of folders) {
+      const key = folder.name === "Favorites" ? "Favorites" : `${source.id}/${folder.name}`;
+      parts.push(h("details", {"data-folder": key, open: openFolders.has(key),
+        ontoggle: e => { if (!modelFilter) { if (e.target.open) openFolders.add(key); else openFolders.delete(key); } }},
+        h("summary", null, h("h3", null, folder.name), h("span", {class: "dim"}, `${folder.models.length}`)),
+        folder.models.map(model => modelRow(block, model, off || working))));
+    }
+  }
+  block.list.replaceChildren(...parts);
+  filterModels(block);
+}
+
+// maps
+
+async function chooseRegion(block) {
+  if (!block.regions) {
+    try {
+      block.regions = await api("/api/maps/regions");
+    } catch (e) {
+      failed(e, "Maps");
+      return;
+    }
+  }
+  block.choosing = true;
+  drawMaps(block, true);
+}
+
+function drawMaps(block, now) {
+  const data = block.data;
+  const off = data.reasons.length > 0 || data.downloading || data.asked || data.deleting;
+  const region = data.country ? [data.country_name || data.country, data.state ? data.state_name || data.state : null].filter(Boolean).join(", ") : "none chosen";
+  let progress = null;
+  if (data.deleting) progress = h("p", {class: "dim"}, "Deleting the maps…");
+  else if (data.downloading) {
+    progress = h("div", {class: "progress"},
+      h("p", null, data.total ? `Downloading: ${data.done} of ${data.total} files` : "Downloading…"),
+      h("progress", data.total ? {max: String(data.total), value: String(data.done)} : {}));
+  } else if (data.asked) progress = h("p", {class: "dim"}, "Asked for. The download starts within a few seconds.");
+  else if (data.unfinished) progress = h("p", {class: "warn"}, `The last download stopped short: ${data.done} of ${data.total} files. Download again to finish it.`);
+  block.top.replaceChildren(...[
+    h("dl", null,
+      h("dt", null, "Region"), h("dd", {class: data.country ? "" : "dim"}, region),
+      h("dt", null, "Last download"), h("dd", {class: data.downloaded ? "" : "dim"}, data.downloaded ? `started ${data.downloaded}` : "never"),
+      h("dt", null, "On the device"), h("dd", null, megabytes(data.size)),
+      data.version ? [h("dt", null, "Map service"), h("dd", null, data.version)] : null),
+    locked(data),
+    progress,
+    h("div", {class: "buttons"},
+      h("button", {disabled: off, onclick: () => chooseRegion(block)}, data.country ? "Choose another region" : "Choose a region"),
+      data.country ? h("button", {disabled: off, onclick: () => act(block, "/api/maps/download", {},
+        ["Download the maps again?", `The maps of ${region} are downloaded anew. This can take a while.`, "Download"])}, "Download again") : null,
+      h("button", {disabled: off || (data.size === 0 && !data.country), onclick: () => act(block, "/api/maps/delete", {},
+        ["Delete all maps?", "Every downloaded map is deleted from the device, and no region is chosen any more.", "Delete them"])}, "Delete the maps")),
+  ].filter(Boolean));
+
+  if (!block.choosing || !block.regions || off) {
+    if (off) block.choosing = false;
+    if (!block.list.contains(document.activeElement) || now) block.list.replaceChildren();
+    return;
+  }
+  if (block.list.childElementCount && !now) return;  // the lists stay as they are while a region is being chosen
+  const option = (entry, chosen) => h("option", {value: entry.ref, selected: entry.ref === chosen}, entry.name);
+  const country = h("select", {"aria-label": "Country", onchange: () => { states.hidden = country.value !== data.with_states; }},
+    h("option", {value: "", selected: !data.country, disabled: true}, "Choose a country"), block.regions.countries.map(entry => option(entry, data.country)));
+  const states = h("select", {"aria-label": "State", hidden: data.country !== data.with_states},
+    block.regions.states.map(entry => option(entry, data.state || "All")));
+  const name = select => select.selectedOptions[0].textContent;
+  block.list.replaceChildren(h("div", {class: "buttons region"}, country, states,
+    h("button", {class: "primary", onclick: async () => {
+      if (!country.value) return;
+      const withState = country.value === data.with_states;
+      const agreed = await ask(`Download the maps of ${name(country)}${withState ? `, ${name(states)}` : ""}?`,
+        "The region is chosen and its maps are downloaded. This can take a while, and a large region takes several GB.", "Download");
+      if (!agreed) return;
+      block.choosing = false;
+      act(block, "/api/maps/region", {country: country.value, state: withState ? states.value : null});
+    }}, "Download its maps"),
+    h("button", {onclick: () => { block.choosing = false; drawMaps(block, true); }}, "Cancel")));
+}
+
 function renderPages() {
   if (!pagesModel) {
     main.replaceChildren(h("p", {class: "dim"}, "Loading…"));
@@ -350,7 +567,8 @@ function renderPages() {
   main.replaceChildren(h("div", {class: "pages"},
     h("nav", {class: "side", "aria-label": "Settings pages"}, pagesModel.pages.map(p =>
       h("a", {href: `#settings/${p.id}`, "aria-current": p.id === page.id ? "page" : null}, p.label))),
-    h("div", {class: "page"}, h("h1", null, page.label), page.description ? h("p", {class: "dim"}, page.description) : null, sections)));
+    h("div", {class: "page"}, h("h1", null, page.label), page.description ? h("p", {class: "dim"}, page.description) : null,
+      page.block ? blockFor(page.block) : null, sections)));
 }
 
 // ---- all values ----
@@ -525,6 +743,10 @@ function route() {
 
 window.addEventListener("hashchange", route);
 setInterval(() => { if (!document.hidden) refresh(); }, REFRESH);
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  refresh();
+  for (const block of blocks.values()) if (block.el.isConnected) loadBlock(block, false);
+});
 route();
 refresh();

@@ -13,7 +13,9 @@ from typing import Any
 
 from openpilot.cereal import messaging
 
-SERVICES = ("deviceState", "managerState", "selfdriveState", "selfdriveStateSP")
+SERVICES = ("deviceState", "managerState", "selfdriveState", "selfdriveStateSP", "modelManagerSP")
+# The parts kept of a message that is large: the model manager sends its whole list of models every second
+PARTS = {"modelManagerSP": ("selectedBundle",)}
 POLL = 0.5  # s between looks: only the latest message of each service is taken
 STALE = 5.  # s after which a message no longer counts
 
@@ -41,7 +43,9 @@ class Live:
       now = time.monotonic()
       for service in SERVICES:
         if sm.updated[service]:
-          self.put(service, sm[service].to_dict(), now)
+          message = sm[service]
+          parts = PARTS.get(service)
+          self.put(service, message.to_dict() if parts is None else {part: getattr(message, part).to_dict() for part in parts}, now)
 
   def put(self, service: str, message: dict[str, Any], now: float | None = None) -> None:
     with self._lock:

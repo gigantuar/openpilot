@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from openpilot.common.params import Params
-from openpilot.sunnypilot.cacticonfig import changes, device, files, pages, settings
+from openpilot.sunnypilot.cacticonfig import changes, device, files, maps, models, pages, settings
 from openpilot.sunnypilot.cacticonfig.access import Access, TooManyAttempts
 from openpilot.sunnypilot.cacticonfig.errors import NotFound, Refused, not_now
 from openpilot.sunnypilot.cacticonfig.files import ConfigFile
@@ -31,6 +31,8 @@ from openpilot.sunnypilot.cacticonfig.live import Live
 WEB = Path(__file__).parent / "web"
 SETTINGS = "/api/settings/"
 FILES = "/api/files/"
+MODELS = "/api/models"
+MAPS = "/api/maps"
 COOKIE = "cacticonfig"
 BODY_LIMIT = 64 * 1024  # bytes of a request's body
 CONTENT_TYPES = {
@@ -68,6 +70,7 @@ class Site:
     self.verbose = verbose
     self._note = note
     self.files = {file.id: file for file in config_files or (files.owntracks_file(), files.rsyncbackup_file())}
+    self.regions = maps.Regions()
     self.address: str | None = None  # where the server listens, once it does
 
   def note(self, text: str) -> None:
@@ -99,6 +102,12 @@ class Site:
       if reveal and setting["sensitive"] and setting["set"]:
         self.note(f"{who}  {key}: value shown")
       return setting
+    if path == MODELS:
+      return models.show(self.params, self.live)
+    if path == MAPS:
+      return maps.show(self.params, self.live)
+    if path == f"{MAPS}/regions":
+      return self.regions.get()
     if path.startswith(FILES):
       file, reveal = self._file(path), "reveal" in query
       shown = files.show(file, reveal)
@@ -119,6 +128,10 @@ class Site:
         raise Refused("nothing to change was given")
     elif path.startswith(SETTINGS) or path == pages.COPY_ALL:
       done = changes.change(self.params, self.live, self.files, path, data.get("value"))
+    elif path.startswith(f"{MODELS}/"):
+      done = models.act(self.params, self.live, path.removeprefix(f"{MODELS}/"), data)
+    elif path.startswith(f"{MAPS}/"):
+      done = maps.act(self.params, self.live, self.regions, path.removeprefix(f"{MAPS}/"), data)
     elif path.startswith(FILES):
       file = self._file(path)
       if not device.state(self.params, self.live)["offroad"]:

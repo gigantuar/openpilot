@@ -241,10 +241,13 @@ def pages(params: Params, live: Live, config_files: dict[str, ConfigFile]) -> Mo
   for panel in sorted(schema().get("panels", []), key=lambda panel: panel.get("order", 0)):
     out.append({"id": panel.get("id", ""), "label": panel.get("label", ""), "description": panel.get("description", ""),
                 "sections": [_section(section, ctx) for section in panel.get("sections", [])]})
+    if panel.get("id") == "models":
+      out[-1]["block"] = "models"  # the models themselves, which the page reads on their own (models.py)
   vehicle = (schema().get("vehicle_settings") or {}).get(ctx.capabilities.get("brand") or "")
   if vehicle:
     out.append({"id": "vehicle", "label": "Vehicle", "description": vehicle.get("description", ""),
                 "sections": [_section(vehicle | {"description": ""}, ctx)]})
+  out.append({"id": "maps", "label": "Maps", "description": "Offline maps, for speed limits and road names from the map.", "sections": [], "block": "maps"})
   out += [_sharing(ctx), _owntracks(ctx, config_files["owntracks"]), _rsyncbackup(ctx, config_files["rsyncbackup"])]
   return {"state": now, "pages": out}
 

@@ -76,6 +76,14 @@ def _engaged(live: Live) -> bool:
   return bool(selfdrive.get("enabled")) or bool(mads.get("enabled"))
 
 
+NOT_RUNNING = "openpilot isn't running, so nothing would carry it out"
+
+
+def not_running(live: Live) -> list[str]:
+  """Why something that openpilot's own processes carry out can't be asked for now. Empty while its manager reports."""
+  return [] if live.get("managerState") is not None else [NOT_RUNNING]
+
+
 def state(params: Params, live: Live) -> dict[str, Any]:
   """Parked or driving. IsOffroad is written by openpilot while it runs. Without it nothing is known: if no
   manager reports either, openpilot isn't running and the device counts as offroad."""
