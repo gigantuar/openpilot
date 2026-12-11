@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CactiConfig</title>
+<link rel="icon" type="image/png" href="/static/logo.png">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="sign-in">
+<form method="post" action="/login" class="card">
+  <img src="/static/logo.png" alt="" width="116" height="116">
+  <h1>CactiConfig</h1>
+  <p>Type the token shown on the terminal that started CactiConfig.</p>
+  <input name="token" aria-label="Token" placeholder="ABCD-EFGH" maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false" autofocus required>
+  <p class="message"><!--message--></p>
+  <button type="submit">Open</button>
+</form>
+</body>
+</html>
