@@ -66,13 +66,26 @@ def _size(count: float) -> str:
   return f"{count / 1e9:.1f} GB"
 
 
-def state(params: Params) -> dict[str, Any]:
-  """Parked or driving. IsOffroad is written by openpilot while it runs: without it, nothing is known."""
-  offroad = stored(params, "IsOffroad")
+def _engaged(live: Live) -> bool:
+  """As the device's own menus count it: openpilot engaged, or steering alone. With no word from openpilot
+  while driving, it counts as engaged."""
+  selfdrive = live.get("selfdriveState")
+  if selfdrive is None:
+    return True
+  mads = (live.get("selfdriveStateSP") or {}).get("mads") or {}
+  return bool(selfdrive.get("enabled")) or bool(mads.get("enabled"))
+
+
+def state(params: Params, live: Live) -> dict[str, Any]:
+  """Parked or driving. IsOffroad is written by openpilot while it runs. Without it nothing is known: if no
+  manager reports either, openpilot isn't running and the device counts as offroad."""
+  flag = stored(params, "IsOffroad")
+  offroad = flag == b"1" or (flag is None and live.get("managerState") is None)
   return {
-    "offroad": offroad == b"1",
-    "known": offroad is not None,
+    "offroad": offroad,
+    "known": flag is not None,
     "always_offroad": params.get_bool("OffroadMode"),
+    "engaged": not offroad and _engaged(live),
   }
 
 
@@ -204,7 +217,7 @@ def processes(live: Live) -> list[dict[str, Any]] | None:
 
 def overview(params: Params, live: Live, address: str | None) -> dict[str, Any]:
   return {
-    "state": state(params),
+    "state": state(params, live),
     "sections": [
       {"title": "Software", "rows": software(params)},
       {"title": "Device", "rows": hardware(live)},

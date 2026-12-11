@@ -5,7 +5,8 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 The web server: Python's own, as the rest of the device uses. It listens on one address, answers only
-requests made to that address by name, and gives the device's data only to a browser that has given the token.
+requests made to that address by name, and gives the device's data, and takes changes, only from a browser that
+has given the token.
 The page's own files (web/) are public: they are part of the open source and hold nothing of the device.
 """
 import datetime
@@ -21,11 +22,15 @@ from typing import Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from openpilot.common.params import Params
-from openpilot.sunnypilot.cacticonfig import device, settings
+from openpilot.sunnypilot.cacticonfig import changes, device, files, pages, settings
 from openpilot.sunnypilot.cacticonfig.access import Access, TooManyAttempts
+from openpilot.sunnypilot.cacticonfig.errors import NotFound, Refused, not_now
+from openpilot.sunnypilot.cacticonfig.files import ConfigFile
 from openpilot.sunnypilot.cacticonfig.live import Live
 
 WEB = Path(__file__).parent / "web"
+SETTINGS = "/api/settings/"
+FILES = "/api/files/"
 COOKIE = "cacticonfig"
 BODY_LIMIT = 64 * 1024  # bytes of a request's body
 CONTENT_TYPES = {
@@ -48,10 +53,6 @@ SIGN_IN_MESSAGES = {
 }
 
 
-class NotFound(Exception):
-  pass
-
-
 def say(text: str) -> None:
   print(text, flush=True)  # at once, also when the output isn't a terminal
 
@@ -59,32 +60,75 @@ def say(text: str) -> None:
 class Site:
   """What the server serves from: the device's settings, its live messages and who may see them."""
 
-  def __init__(self, params: Params, live: Live, access: Access, verbose: bool = False, note: Callable[[str], None] = say):
+  def __init__(self, params: Params, live: Live, access: Access, verbose: bool = False, note: Callable[[str], None] = say,
+               config_files: tuple[ConfigFile, ...] | None = None):
     self.params = params
     self.live = live
     self.access = access
     self.verbose = verbose
     self._note = note
+    self.files = {file.id: file for file in config_files or (files.owntracks_file(), files.rsyncbackup_file())}
     self.address: str | None = None  # where the server listens, once it does
 
   def note(self, text: str) -> None:
-    """A line for the terminal that started the server: who signed in, and later what was changed. Only what can be
+    """A line for the terminal that started the server: who signed in, and what was changed. Only what can be
     printed is: a request or a value can't make the terminal do anything."""
     plain = "".join(c if c == "\n" or c.isprintable() else c.encode("unicode_escape").decode() for c in text)
     self._note(f"{datetime.datetime.now():%H:%M:%S}  {plain}")
 
+  def _file(self, path: str) -> ConfigFile:
+    file = self.files.get(path.removeprefix(FILES))
+    if file is None:
+      raise NotFound
+    return file
+
   # The device's data, by path. Each needs a signed-in browser.
-  def read(self, path: str) -> Any:
+  def read(self, path: str, query: dict[str, list[str]], who: str) -> Any:
     if path == "/api/overview":
       return device.overview(self.params, self.live, self.address)
+    if path == "/api/pages":
+      return pages.pages(self.params, self.live, self.files)
     if path == "/api/settings":
       return {"settings": settings.summary(self.params)}
-    if path.startswith("/api/settings/"):
+    if path.startswith(SETTINGS):
+      key, reveal = path.removeprefix(SETTINGS), "reveal" in query
       try:
-        return settings.detail(self.params, path.removeprefix("/api/settings/"))
+        setting = settings.detail(self.params, key, reveal) | changes.by_hand(self.params, self.live, key)
       except settings.UnknownSetting as e:
         raise NotFound from e
+      if reveal and setting["sensitive"] and setting["set"]:
+        self.note(f"{who}  {key}: value shown")
+      return setting
+    if path.startswith(FILES):
+      file, reveal = self._file(path), "reveal" in query
+      shown = files.show(file, reveal)
+      if reveal and shown["secret"]:
+        self.note(f"{who}  {file.title}: settings file shown with its password")
+      return shown
     raise NotFound
+
+  # Changes, by path. Each needs a signed-in browser too, and is noted on the terminal.
+  def write(self, path: str, data: dict[str, Any], who: str) -> Any:
+    if path.startswith(SETTINGS) and "value" not in data:
+      key = path.removeprefix(SETTINGS)
+      if data.get("remove") is True:
+        done = changes.remove_by_hand(self.params, self.live, key)
+      elif "text" in data:
+        done = changes.set_by_hand(self.params, self.live, key, data["text"])
+      else:
+        raise Refused("nothing to change was given")
+    elif path.startswith(SETTINGS) or path == pages.COPY_ALL:
+      done = changes.change(self.params, self.live, self.files, path, data.get("value"))
+    elif path.startswith(FILES):
+      file = self._file(path)
+      if not device.state(self.params, self.live)["offroad"]:
+        raise not_now("settings files change only while offroad")
+      files.save(file, data.get("text"))
+      done = f"{file.title}: settings file saved ({file.path})"
+    else:
+      raise NotFound
+    self.note(f"{who}  {done}")
+    return {"done": done}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -203,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
     elif not signed_in:
       self._error(HTTPStatus.UNAUTHORIZED, "sign in first")
     else:
-      self._api(lambda: self.app.site.read(url.path))
+      self._api(lambda: self.app.site.read(url.path, parse_qs(url.query, keep_blank_values=True), self.client_address[0]))
 
   def do_POST(self) -> None:
     if not self._allowed():
@@ -215,14 +259,29 @@ class Handler(BaseHTTPRequestHandler):
       self._sign_in(parse_qs(body.decode("utf-8", "replace")).get("token", [""])[0])
     elif not self.app.site.access.signed_in(self._session()):
       self._error(HTTPStatus.UNAUTHORIZED, "sign in first")
-    else:
-      self._error(HTTPStatus.NOT_FOUND, "not found")
+    elif (data := self._data(body)) is not None:
+      self._api(lambda: self.app.site.write(url.path, data, self.client_address[0]))
+
+  def _data(self, body: bytes) -> dict[str, Any] | None:
+    """A change's details: JSON, sent as JSON. (A form on another site can't send that.)"""
+    data = None
+    if self.headers.get("Content-Type", "").split(";")[0].strip().lower() == "application/json":
+      try:
+        data = json.loads(body)
+      except ValueError:
+        pass
+    if not isinstance(data, dict):
+      self._error(HTTPStatus.BAD_REQUEST, "a change is sent as a JSON object")
+      return None
+    return data
 
   def _api(self, answer: Callable[[], Any]) -> None:
     try:
       data = answer()
     except NotFound:
       self._error(HTTPStatus.NOT_FOUND, "not found")
+    except Refused as e:
+      self._error(e.status, str(e))
     except Exception as e:
       self.app.site.note(f"error answering {self.path}:\n{traceback.format_exc()}")
       self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"{type(e).__name__}: {e}")
