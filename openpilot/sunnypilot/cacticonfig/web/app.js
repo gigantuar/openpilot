@@ -773,11 +773,218 @@ dialog.addEventListener("click", e => { if (e.target === dialog) dialog.close();
 
 // ---- which page ----
 
+// ---- logs ----
+// The device's logs, a part at a time: the newest first, older ones when asked for, and with "Follow" what is written meanwhile.
+
+const LOG_FOLLOW = 2000;  // ms between looks while following
+const LOG_KEEP = 5000;  // lines kept on the page while following
+const LOG_KINDS = [["device", "openpilot"], ["journal", "System journal"], ["console", "Console"], ["files", "Files"], ["updater", "Updater"]];
+const LOG_LEVELS = [[50, "critical"], [40, "error"], [30, "warning"], [20, "info"], [10, "debug"]];
+const logs = {kind: "device", level: "0", source: "", q: "", until: "", follow: false, lines: "1000", count: 0, sources: new Set(), newer: "", older: null,
+              searchedTo: null, run: 0, busy: false, next: "", timer: 0, typing: 0, file: "", body: null, status: null, error: ""};
+
+function pad(number, width) {
+  return String(number).padStart(width || 2, "0");
+}
+
+function logTime(seconds, withDate) {
+  if (!seconds) return "—";
+  const at = new Date(seconds * 1000);
+  const time = `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+  return withDate ? `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${time}` : `${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${time}.${pad(at.getMilliseconds(), 3)}`;
+}
+
+function logRow(entry) {
+  const level = (LOG_LEVELS.find(([least]) => entry.level >= least) || [0, ""])[1];
+  const text = h("td", {class: "mono text"}, entry.text);
+  const row = h("tr", {class: `level-${level || "none"}`},
+    h("td", {class: "mono when"}, logTime(entry.time)), h("td", {class: "level"}, level), h("td", {class: "source"}, entry.source), text);
+  if (entry.where || entry.trace) {
+    // a click shows where the line was reported from, and an error's traceback; selecting text doesn't
+    const toggle = () => {
+      if (String(getSelection())) return;
+      const more = text.querySelector(".more");
+      if (more) more.remove();
+      else text.append(h("div", {class: "more"}, entry.where ? h("div", {class: "dim"}, entry.where) : null, entry.trace ? h("pre", null, entry.trace) : null));
+    };
+    row.tabIndex = 0;
+    row.classList.add("opens");
+    row.addEventListener("click", toggle);
+    row.addEventListener("keydown", e => { if (e.key === "Enter") toggle(); });
+  }
+  return row;
+}
+
+function logQuery(extra) {
+  const query = new URLSearchParams(extra || {});
+  if (logs.kind === "console") query.set("lines", logs.lines);
+  if (logs.kind !== "device" && logs.kind !== "journal") return query;
+  if (logs.level !== "0") query.set("level", logs.level);
+  if (logs.source) query.set("source", logs.source);
+  if (logs.q.trim()) query.set("q", logs.q.trim());
+  const until = logs.until ? new Date(logs.until).getTime() / 1000 : NaN;
+  if (!Number.isNaN(until)) query.set("until", String(until));
+  return query;
+}
+
+function drawLogStatus() {
+  if (!logs.status) return;
+  const parts = [];
+  if (logs.error) parts.push(h("span", {class: "bad"}, logs.error));
+  else if (logs.kind === "device" || logs.kind === "journal") {
+    parts.push(h("span", {class: "dim"}, `${logs.count} ${logs.count === 1 ? "line" : "lines"}` +
+      (logs.searchedTo ? `, looked back to ${logTime(logs.searchedTo, true)}` : "") + (logs.older === null ? ": that is all there is" : "")));
+    if (logs.older !== null) parts.push(h("button", {onclick: e => { e.target.disabled = true; loadLogs("older"); }}, "Look further back"));
+  }
+  logs.status.replaceChildren(...parts);
+  const sources = main.querySelector("select[aria-label='Process']");
+  if (sources && sources.options.length !== logs.sources.size + 1) {
+    sources.replaceChildren(h("option", {value: ""}, "Every process"),
+      ...[...logs.sources].sort().map(source => h("option", {value: source, selected: source === logs.source}, source)));
+  }
+}
+
+function logFollows() {
+  return logs.follow && (logs.kind === "console" || (!logs.until && (logs.kind === "device" || logs.kind === "journal")));
+}
+
+function followLogs() {
+  clearTimeout(logs.timer);
+  if (view !== "logs" || document.hidden || logs.busy || !logFollows()) return;
+  loadLogs(logs.kind === "console" || logs.newer ? "follow" : "new");  // with no mark to go on from, from the newest again
+}
+
+async function loadLogs(how) {
+  // how: "new" from the newest, "older" the next part back, "follow" what was written since
+  if (how !== "new" && logs.busy) {
+    if (how === "older") logs.next = how;  // once the look that is under way is back
+    return;
+  }
+  const run = how === "new" ? ++logs.run : logs.run;
+  const kind = logs.kind;
+  clearTimeout(logs.timer);
+  logs.busy = true;
+  if (how === "new") Object.assign(logs, {next: "", newer: "", older: null, searchedTo: null});
+  let answer = null;
+  try {
+    const extra = how === "older" ? {before: logs.older} : how === "follow" && kind !== "console" ? {after: logs.newer} : {};
+    answer = await api(`/api/logs/${kind}?${logQuery(extra)}`);
+    if (kind === "files" && logs.file) answer.shown = await api(`/api/logs/file?${new URLSearchParams({id: logs.file})}`).catch(e => ({error: e.message}));
+  } catch (e) {
+    if (e instanceof SignedOut) return;
+    if (run === logs.run) logs.error = e instanceof TypeError ? "No answer from the device." : e.message;
+  }
+  if (run !== logs.run || view !== "logs" || kind !== logs.kind) return;  // something else was asked for meanwhile
+  logs.busy = false;
+  if (answer && answer.gap) return loadLogs("new");  // more was written than a look gives: from the newest again
+  if (answer) {
+    logs.error = "";
+    if (kind === "device" || kind === "journal") {
+      const rows = answer.entries.map(logRow);
+      if (how === "new") logs.body.replaceChildren(...rows);
+      else if (how === "older") logs.body.append(...rows);
+      else logs.body.prepend(...rows);
+      while (logs.body.rows.length > LOG_KEEP && how === "follow") logs.body.lastChild.remove();
+      logs.count = logs.body.rows.length;
+      if (how !== "follow") {
+        logs.older = answer.older;
+        logs.searchedTo = answer.searched_to;
+      }
+      if (answer.newer !== undefined) logs.newer = answer.newer;
+      for (const source of answer.sources || []) logs.sources.add(source);
+    } else if (kind === "console") {
+      const atEnd = logs.body.scrollTop + logs.body.clientHeight >= logs.body.scrollHeight - 30;
+      logs.body.textContent = answer.text || "Nothing on the console.";
+      if (atEnd || how === "new") logs.body.scrollTop = logs.body.scrollHeight;
+    } else if (kind === "files") {
+      drawLogFiles(answer);
+    } else {
+      logs.body.replaceChildren(
+        h("dl", null, answer.rows.map(row => [h("dt", null, row.label), h("dd", {class: row.tone}, row.value || "—")])),
+        h("h2", null, "The last failure"),
+        answer.text ? h("pre", {class: "console"}, answer.text) : h("p", {class: "dim"}, "None recorded."));
+    }
+  }
+  drawLogStatus();
+  if (logs.next && logs.older !== null) {
+    logs.next = "";
+    return loadLogs("older");
+  }
+  logs.next = "";
+  if (logFollows()) logs.timer = setTimeout(followLogs, LOG_FOLLOW);
+}
+
+function drawLogFiles(answer) {
+  const shown = answer.shown;
+  logs.body.replaceChildren(
+    ...answer.folders.map(folder => h("section", {class: "card"},
+      h("h2", null, folder.title),
+      h("p", {class: "dim mono"}, folder.folder),
+      folder.files.length ? h("ul", {class: "files"}, folder.files.map(file => h("li", null,
+        h("button", {class: file.id === logs.file ? "primary" : "", onclick: () => { logs.file = file.id; loadLogs("new"); }}, file.name),
+        h("span", {class: "dim"}, `${size(file.size)}, ${logTime(file.modified, true)}`)))) : h("p", {class: "dim"}, "No files."))),
+    shown ? h("section", {class: "card"},
+      h("h2", null, shown.error ? logs.file : shown.name),
+      shown.error ? h("p", {class: "bad"}, `Couldn't be read: ${shown.error}`) : [
+        shown.cut ? h("p", {class: "dim"}, `Only its end is shown: the last ${size(shown.text.length)} of ${size(shown.size)}.`) : null,
+        h("pre", {class: "console"}, shown.text || "The file is empty.")]) : "");
+  const text = logs.body.querySelector("pre.console");
+  if (text) text.scrollTop = text.scrollHeight;
+}
+
+function renderLogs() {
+  clearTimeout(logs.timer);
+  logs.busy = false;
+  logs.error = "";
+  const again = () => loadLogs("new");
+  const pick = (name, label, options) => h("select", {"aria-label": label, onchange: e => { logs[name] = e.target.value; again(); }},
+    options.map(([value, text]) => h("option", {value, selected: logs[name] === value}, text)));
+  const follow = h("label", {class: "follow"}, h("input", {type: "checkbox", checked: logs.follow, onchange: e => { logs.follow = e.target.checked; again(); }}), "Follow");
+  const reload = h("button", {onclick: again}, "Reload");
+  let controls = null;
+  if (logs.kind === "device" || logs.kind === "journal") {
+    logs.sources = new Set(logs.source ? [logs.source] : []);
+    controls = h("div", {class: "controls"},
+      h("input", {type: "search", placeholder: "Search the lines", "aria-label": "Search", value: logs.q,
+        oninput: e => { logs.q = e.target.value; clearTimeout(logs.typing); logs.typing = setTimeout(again, 350); }}),
+      pick("level", "Level", [["0", "Every level"], ["20", "Info and worse"], ["30", "Warnings and worse"], ["40", "Errors"]]),
+      h("select", {"aria-label": "Process", onchange: e => { logs.source = e.target.value; again(); }}, h("option", {value: ""}, "Every process")),
+      h("label", {class: "follow"}, "Up to", h("input", {type: "datetime-local", step: "1", "aria-label": "Up to this time", value: logs.until,
+        onchange: e => { logs.until = e.target.value; again(); }})),
+      follow, reload);
+    logs.body = h("tbody", null);
+  } else if (logs.kind === "console") {
+    controls = h("div", {class: "controls"}, pick("lines", "Lines", [["500", "500 lines"], ["1000", "1000 lines"], ["3000", "3000 lines"], ["5000", "5000 lines"]]),
+      follow, reload);
+    logs.body = h("pre", {class: "console tall"});
+  } else {
+    controls = h("div", {class: "controls"}, reload);
+    logs.body = h("div", null);
+  }
+  logs.status = h("p", {class: "log-status"});
+  const about = {
+    device: "What openpilot's processes report, at “info” and worse. The device keeps the most recent of it.",
+    journal: "The operating system's own log.",
+    console: "What openpilot's manager and its processes print, as in the tmux session they run in.",
+    files: "Crash reports, and the troubleshooting logs of features.",
+    updater: "What the updater last did.",
+  }[logs.kind];
+  main.replaceChildren(h("div", {class: "logs"},
+    h("nav", {class: "tabs", "aria-label": "Logs"}, LOG_KINDS.map(([kind, label]) =>
+      h("a", {href: `#logs/${kind}`, "aria-current": kind === logs.kind ? "page" : null}, label))),
+    h("p", {class: "dim"}, about),
+    controls,
+    logs.status,
+    logs.kind === "device" || logs.kind === "journal" ? h("table", {class: "lines"}, logs.body) : logs.body));
+  again();
+}
+
 let view = "";
 
 function route() {
   const [name, id] = location.hash.slice(1).split("/");
-  view = name === "settings" || name === "all" ? name : "status";
+  view = name === "settings" || name === "all" || name === "logs" ? name : "status";
+  if (view !== "logs") clearTimeout(logs.timer);
   for (const link of document.querySelectorAll("header nav a")) {
     link.toggleAttribute("aria-current", link.getAttribute("href") === `#${view}`);
   }
@@ -788,6 +995,9 @@ function route() {
   } else if (view === "all") {
     renderSettings();
     loadSettings();
+  } else if (view === "logs") {
+    if (LOG_KINDS.some(([kind]) => kind === id)) logs.kind = id;
+    renderLogs();
   } else {
     statusShape = "";
     renderStatus();
@@ -799,6 +1009,7 @@ setInterval(() => { if (!document.hidden) refresh(); }, REFRESH);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
   refresh();
+  followLogs();
   for (const block of blocks.values()) if (block.el.isConnected) loadBlock(block, false);
 });
 route();

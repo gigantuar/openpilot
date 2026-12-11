@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from openpilot.common.params import Params
-from openpilot.sunnypilot.cacticonfig import actions, changes, device, files, maps, models, pages, settings
+from openpilot.sunnypilot.cacticonfig import actions, changes, device, files, logs, maps, models, pages, settings
 from openpilot.sunnypilot.cacticonfig.access import Access, TooManyAttempts
 from openpilot.sunnypilot.cacticonfig.errors import NotFound, Refused, not_now
 from openpilot.sunnypilot.cacticonfig.files import ConfigFile
@@ -108,6 +108,8 @@ class Site:
       return maps.show(self.params, self.live)
     if path == f"{MAPS}/regions":
       return self.regions.get()
+    if path.startswith(logs.PATH):
+      return logs.read(self.params, self.files, path, query)
     if path.startswith(FILES):
       file, reveal = self._file(path), "reveal" in query
       shown = files.show(file, reveal)

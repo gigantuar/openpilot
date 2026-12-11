@@ -66,6 +66,10 @@ taking the SSH keys of a GitHub account reads them from GitHub.
 - **All values:** every saved value the build knows, with its type, flags, default and what is stored now. Values
   that look like passwords or tokens are shown only when asked for, which is noted on the terminal. Any of them can
   be changed or removed by hand.
+- **Logs,** for troubleshooting: what openpilot's processes report (the log openpilot keeps on the device), by
+  level, by process, by words in the line and up to a time, newest first, further back when asked, and followed as
+  it is written; the system journal, the same way; what openpilot prints on its console; crash reports and
+  OwnTracks' troubleshooting log; and what the updater last did. Recorded drives aren't shown.
 
 ## Changing things
 
@@ -104,6 +108,9 @@ it is made, and whether the value fits:
 Every change is printed on the terminal that started CactiConfig, with the address it came from. Values that look
 like passwords or tokens are left out of that line.
 
+Looking at the logs changes nothing on the device. They are shown as they were written: a log can name the device,
+its networks and addresses, and OwnTracks' troubleshooting log holds positions.
+
 ## Files
 
 | File | What it is |
@@ -119,6 +126,7 @@ like passwords or tokens are left out of that line.
 | `models.py` | The driving models: the one in use, the ones to choose from, a download as it goes |
 | `maps.py` | The offline maps: the region, downloading and deleting |
 | `actions.py` | The device's functions: power, updates, uninstall, SSH keys, pairing, sunnylink's backups |
+| `logs.py` | The logs: openpilot's own, the system journal, the console, crash reports, the updater's last result |
 | `errors.py` | What the server answers a request it won't carry out |
 | `device.py` | What the status page shows, and whether the device is parked, driving or engaged |
 | `live.py` | The device's live messages: its readings, and whether openpilot is engaged |
