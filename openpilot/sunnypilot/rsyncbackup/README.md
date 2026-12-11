@@ -20,6 +20,7 @@ it stays there when the device later deletes its own copy to make room.
    identity_file = "/data/rsyncbackup/id_ed25519"  # optional
    known_hosts = "/data/rsyncbackup/known_hosts"   # optional
    port = 22                                       # optional
+   exclude = []                                    # optional: names of files not to copy
    ```
 
 3. Make a key for the device with no passphrase (`ssh-keygen -t ed25519 -N "" -f /data/rsyncbackup/id_ed25519`,
@@ -46,6 +47,33 @@ command="rrsync -wo -no-del /backups/comma",restrict ssh-ed25519 AAAA... comma
 `-wo` allows writing only and `-no-del` refuses rsync's delete options. With it, `destination` names a
 folder relative to that one, for example `user@server.local:/`. The key can still overwrite a file it
 sends again, so keep snapshots of the backup folder on the server if that matters to you.
+
+## Leaving files out
+
+By default everything is copied. Video is most of it: each minute of driving records about 36 MB from
+each of the two road cameras, 2 MB of low-resolution video and 11 MB of logs. To copy only some files,
+list their names in `exclude`; `*` and `?` are wildcards, and a name can also be a folder's, which leaves
+out everything in it:
+
+```toml
+exclude = ["*.hevc", "qcamera.ts"]   # logs only: no video
+```
+
+| Name | What it is |
+| --- | --- |
+| `fcamera.hevc` | road camera video |
+| `ecamera.hevc` | wide road camera video |
+| `dcamera.hevc` | driver camera video, recorded only when recording the driver camera is turned on |
+| `qcamera.ts` | small, low-resolution road camera video |
+| `*.hevc` | every full-size video, including from any camera added later |
+| `rlog.zst`, `qlog.zst` | the full log and the small log |
+
+A pattern applies to the boot and crash logs too: `*.zst` would leave those out as well. A file that is
+left out is treated as if it weren't there, so the arrival is backed up once everything else is.
+
+To copy everything once, excluded files included (at home, with the device plugged in, for example),
+create `/data/rsyncbackup/copy_all` over SSH and remove it once the status says "up to date". The backup
+removes it itself whenever it starts, so it can't outlive a reboot.
 
 ## What it does
 
