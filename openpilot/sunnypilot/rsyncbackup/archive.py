@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 rsync backup's settings, what to copy, and the copy itself. A group is a top-level file or folder in
 the log folder: a segment, or the boot and crash folders.
 """
+import fnmatch
 import os
 import re
 import shlex
@@ -16,7 +17,7 @@ import stat
 import subprocess
 import tempfile
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ CONFIG_DIR = Path("/data/rsyncbackup")
 CONFIG_NAME = "config.toml"
 EXAMPLE_NAME = "config.example.toml"
 STATUS_NAME = "status"
+COPY_ALL_NAME = "copy_all"  # while this file exists, exclude is ignored: everything is copied
 SSH_CONFIG_NAME = "ssh_config"
 # The server's only name on rsync's and ssh's command lines, which drive logs record with every running program: its
 # address and the SSH user are in SSH_CONFIG_NAME
@@ -43,6 +45,21 @@ destination = "{PLACEHOLDER_DESTINATION}"     # REQUIRED: SSH user, server and a
 identity_file = "{DEFAULTS['identity_file']}"        # optional: the device's SSH key, no passphrase, mode 600
 known_hosts = "{DEFAULTS['known_hosts']}"         # optional: the server's host key
 port = {DEFAULTS['port']}                                             # optional: the server's SSH port
+
+# optional: names of files or folders not to copy, from the drives and the boot and crash logs alike.
+# * and ? are wildcards. Empty: everything is copied. For example:
+#   "fcamera.hevc"   road camera video, about 36 MB a minute of driving
+#   "ecamera.hevc"   wide road camera video, about 36 MB a minute
+#   "dcamera.hevc"   driver camera video, recorded only when recording the driver camera is turned on
+#   "qcamera.ts"     small, low-resolution road camera video, about 2 MB a minute
+#   "*.hevc"         every full-size video, including from any camera added later
+#   "rlog.zst"       the full log, about 10 MB a minute
+#   "qlog.zst"       the small log, under 1 MB a minute
+# A pattern matches the boot and crash logs too: "*.zst" would leave those out as well.
+# Logs only:  exclude = ["*.hevc", "qcamera.ts"]
+# To copy everything once, excluded files included, while the device is on the network: create the file
+# copy_all next to this one, and remove it afterwards. It is also removed whenever the backup starts.
+exclude = []
 """
 BATCH_GROUPS = 32  # groups per rsync run: one SSH connection each
 DESTINATION = re.compile(r"(?:(?P<user>[\w.][\w.-]*)@)?(?P<host>[\w][\w.-]*|\[[0-9a-fA-F:]+\]):(?P<folder>/[^\x00\r\n]*)")
@@ -61,6 +78,7 @@ class Config:
   identity_file: str
   known_hosts: str
   port: int
+  exclude: tuple[str, ...] = ()
 
 
 def _write_private(path: Path, text: str):
@@ -122,7 +140,9 @@ def load_config(directory: Path) -> Config:
     raise ValueError("SSH key or known_hosts file missing")
   if not all(SSH_PATH.fullmatch(p) for p in (cfg.identity_file, cfg.known_hosts)):
     raise ValueError("SSH key or known_hosts path: use letters, digits, spaces and . _ - / + , = @ only")
-  return cfg
+  if not isinstance(cfg.exclude, list | tuple) or not all(isinstance(p, str) and p and "/" not in p and "\0" not in p for p in cfg.exclude):
+    raise ValueError('exclude: a list of file or folder names, such as ["*.hevc"], without /')
+  return replace(cfg, exclude=tuple(cfg.exclude))
 
 
 # Relative name, modification time, size and mode of each file. None: the group is being recorded (it holds a lock).
@@ -130,10 +150,18 @@ Group = tuple[tuple[str, int, int, int], ...]
 Snapshot = dict[str, Group | None]
 
 
-def snapshot(root: Path) -> Snapshot:
-  """Every lock is live: locks left by a power cut are cleared at start-up, before recording starts."""
+def excluded(name: str, exclude: tuple[str, ...]) -> bool:
+  return any(fnmatch.fnmatchcase(name, pattern) for pattern in exclude)
+
+
+def snapshot(root: Path, exclude: tuple[str, ...] = ()) -> Snapshot:
+  """Every lock is live: locks left by a power cut are cleared at start-up, before recording starts.
+  Files and folders whose name matches a pattern in exclude are left out, as if they weren't there; a lock
+  still counts, whatever its name."""
   result: Snapshot = {}
   for top in root.iterdir():
+    if excluded(top.name, exclude):
+      continue
     files = []
     todo = [top]
     while todo:
@@ -145,7 +173,7 @@ def snapshot(root: Path) -> Snapshot:
         if any(p.name.endswith(".lock") for p in children):
           result[top.name] = None
           break
-        todo.extend(children)
+        todo.extend(p for p in children if not excluded(p.name, exclude))
     else:
       result[top.name] = tuple(sorted(files))
   return result

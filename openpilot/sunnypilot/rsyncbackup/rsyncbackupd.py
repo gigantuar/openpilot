@@ -9,7 +9,9 @@ rsync backup: while the device is on the configured Wi-Fi network, copies finish
 boot and crash logs to a server over SSH. Never deletes anything on either side. Runs while
 RsyncBackupEnabled is on; settings live in /data/rsyncbackup/config.toml, never in params. The status
 is kept in two parts for the same reason: RsyncBackupStatus has it in brief, and /data/rsyncbackup/status
-has the full text, which can name the network and the server.
+has the full text, which can name the network and the server. While the file copy_all exists in that folder,
+the exclude setting is ignored and everything is copied; the file is removed whenever the backup starts, so it
+can't outlive a reboot.
 """
 import itertools
 import os
@@ -17,9 +19,10 @@ import signal
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
-from openpilot.sunnypilot.rsyncbackup.archive import CONFIG_DIR, Arrival, Config, NotConfigured, Group, Transfer, ensure_files, load_config, \
+from openpilot.sunnypilot.rsyncbackup.archive import CONFIG_DIR, COPY_ALL_NAME, Arrival, Config, NotConfigured, Group, Transfer, ensure_files, load_config, \
                                                     save_status, snapshot, start_transfer, stop_transfer
 
 SCAN_INTERVAL = 5  # s, until the arrival is backed up
@@ -102,7 +105,7 @@ class Backup:
     try:
       batch = next(self.batches, None)
       if batch is None:
-        current = snapshot(self.root)
+        current = snapshot(self.root, cfg.exclude)
         if not current and self.arrival is None:
           self._set("idle", "up to date")
           self.next_scan = now + SCAN_INTERVAL
@@ -155,6 +158,7 @@ def main():
   backup = Backup(root)
   try:
     ensure_files(CONFIG_DIR)
+    (CONFIG_DIR / COPY_ALL_NAME).unlink(missing_ok=True)
   except OSError:
     pass  # reported by load_config below
   pm = messaging.PubMaster(["rsyncBackupState"])
@@ -170,6 +174,8 @@ def main():
         next_config = now + CONFIG_INTERVAL
         try:
           settings, config_error = load_config(CONFIG_DIR), ""
+          if (CONFIG_DIR / COPY_ALL_NAME).exists():
+            settings = replace(settings, exclude=())
         except NotConfigured as e:
           settings, config_error = None, f"not configured: {e}"
         except (OSError, ValueError) as e:  # tomllib's errors are ValueErrors

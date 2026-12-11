@@ -19,7 +19,7 @@ from unittest.mock import Mock, patch
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.rsyncbackup import archive, rsyncbackupd
-from openpilot.sunnypilot.rsyncbackup.archive import DEFAULT_CONFIG, Config, NotConfigured, ensure_files, load_config, snapshot, \
+from openpilot.sunnypilot.rsyncbackup.archive import COPY_ALL_NAME, DEFAULT_CONFIG, Config, NotConfigured, ensure_files, load_config, snapshot, \
                                                   start_transfer, transfer_command
 from openpilot.sunnypilot.rsyncbackup.notice import BackupNotice
 from openpilot.sunnypilot.rsyncbackup.rsyncbackupd import Backup
@@ -204,6 +204,33 @@ class TestBackup(unittest.TestCase):
     self.tick(1)
     self.assertEqual(self.backup.status, "paused, rsync or file error: couldn't start rsync or read a file")
 
+  def files_sent(self) -> set[str]:
+    return {name for group in self.start.call_args.args[2].values() for name, *_ in group}
+
+  def test_excluded_files_and_folders_are_not_sent(self):
+    self.cfg = Config("MyNetwork", "user@server:/backups", "/keys/id", "/keys/hosts", 22, ("*.hevc", "qcamera.ts", "crash"))
+    segment = self.segment(0)
+    for name in ("fcamera.hevc", "ecamera.hevc", "qcamera.ts", "qlog.zst"):
+      (segment / name).write_bytes(b"x")
+    for folder in ("boot", "crash"):
+      (self.root / folder).mkdir()
+      (self.root / folder / "log.zst").write_bytes(b"x")
+    self.tick(1)
+    self.assertEqual(self.files_sent(), {segment.name, f"{segment.name}/rlog.zst", f"{segment.name}/qlog.zst", "boot", "boot/log.zst"})
+    self.tick(2)
+    self.assertEqual(self.completed_at(), 2)  # complete without the excluded files
+
+  def test_a_lock_counts_whatever_its_name(self):
+    self.cfg = Config("MyNetwork", "user@server:/backups", "/keys/id", "/keys/hosts", 22, ("fcamera.hevc*",))
+    recording = self.segment(0, locked=True)  # its lock is fcamera.hevc.lock
+    self.tick(1)
+    self.start.assert_not_called()
+    self.assertEqual(self.backup.status, "finishing: waiting for the last segment to close")
+    (recording / "fcamera.hevc.lock").unlink()
+    (recording / "fcamera.hevc").write_bytes(b"x")
+    self.tick(6)
+    self.assertEqual(self.files_sent(), {recording.name, f"{recording.name}/rlog.zst"})
+
 
 class TestConfig(unittest.TestCase):
   def setUp(self):
@@ -278,6 +305,28 @@ class TestConfig(unittest.TestCase):
     key.touch()
     self.path.write_text(f'wifi_network="MyNetwork"\ndestination="user@server:/backups"\nidentity_file="{key}"\nknown_hosts="{hosts}"\n')
     self.assertEqual(load_config(self.folder).identity_file, str(key))
+
+  def test_exclude(self):
+    key, hosts = self.write_keys()
+    base = f'wifi_network="MyNetwork"\ndestination="user@server:/backups"\nidentity_file="{key}"\nknown_hosts="{hosts}"\n'
+    self.path.write_text(base)
+    self.assertEqual(load_config(self.folder).exclude, ())  # copies everything unless set
+    self.path.write_text(base + 'exclude = ["*.hevc", "qcamera.ts"]\n')
+    self.assertEqual(load_config(self.folder).exclude, ("*.hevc", "qcamera.ts"))
+    for setting in ('exclude = "*.hevc"', 'exclude = [1]', 'exclude = [""]', 'exclude = ["realdata/*.hevc"]', 'exclude = ["a\\u0000"]',
+                    'exclude = {hevc = true}'):
+      self.path.write_text(base + setting + "\n")
+      with self.assertRaisesRegex(ValueError, "^exclude: ", msg=setting):
+        load_config(self.folder)
+    # the template's settings, filled in, are valid as they are, and its example is too
+    text = DEFAULT_CONFIG.replace('wifi_network = ""', 'wifi_network = "MyNetwork"').replace(archive.PLACEHOLDER_DESTINATION, "user@server:/backups") \
+                         .replace(str(archive.DEFAULTS["identity_file"]), str(key)).replace(str(archive.DEFAULTS["known_hosts"]), str(hosts))
+    self.path.write_text(text)
+    self.assertEqual(load_config(self.folder).exclude, ())
+    example = re.search(r"^# Logs only: +(exclude = .*)$", DEFAULT_CONFIG, re.M)
+    assert example is not None
+    self.path.write_text(text.replace("\nexclude = []", "\n" + example.group(1)))
+    self.assertEqual(load_config(self.folder).exclude, ("*.hevc", "qcamera.ts"))
 
 
 class TestTransfer(unittest.TestCase):
@@ -354,6 +403,26 @@ class TestTransfer(unittest.TestCase):
         src.unlink()
         sync()
         self.assertTrue(copy.is_file())  # never deletes on the server
+
+  @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+  def test_real_rsync_leaves_excluded_files_behind(self):
+    """rsync is given the folder and its files by name: it must not add the rest of the folder"""
+    with tempfile.TemporaryDirectory() as tmp:
+      base = Path(tmp)
+      root, dst = base / "source", base / "backup"
+      segment = root / "00000001--0123456789--0"
+      segment.mkdir(parents=True)
+      dst.mkdir()
+      for name in ("rlog.zst", "fcamera.hevc", "qcamera.ts"):
+        (segment / name).write_bytes(b"x")
+      ssh = base / "ssh"
+      ssh.write_text('#!/bin/sh\nwhile [ "$1" != rsync ]; do shift || exit 1; done\nexec sh -c "$*"\n')
+      ssh.chmod(0o700)
+      cfg = Config("MyNetwork", f"server:{dst}/", "/keys/id", "/keys/hosts", 22)
+      with patch.dict(os.environ, PATH=f"{base}:{os.environ['PATH']}"):
+        batch = {n: g for n, g in snapshot(root, ("*.hevc",)).items() if g is not None}
+        self.assertEqual(start_transfer(cfg, root, batch, base).wait(timeout=10), 0)
+      self.assertEqual(sorted(p.name for p in (dst / segment.name).iterdir()), ["qcamera.ts", "rlog.zst"])
 
 
   @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
@@ -455,6 +524,27 @@ class TestProcess(OpenpilotTestCase):
         statuses, _ = self.run_once(folder, {"wpa_state": "COMPLETED", "ssid": "OtherNetwork"})
     self.assertEqual([call.args[1] for call in save.call_args_list], ["waiting for Wi-Fi: MyNetwork", None])
     self.assertEqual(statuses, ["waiting for Wi-Fi"])  # params are saved in every drive's logs: no network or server names
+
+  def test_copy_all(self):
+    """While copy_all exists, exclude is ignored; the file is removed when the backup starts"""
+    with tempfile.TemporaryDirectory() as tmp:
+      folder = Path(tmp) / "rsyncbackup"
+      folder.mkdir()
+      (folder / "id").touch()
+      (folder / "hosts").touch()
+      (folder / "config.toml").write_text('wifi_network="MyNetwork"\ndestination="user@server:/backups"\nexclude=["*.hevc"]\n' +
+                                          f'identity_file="{folder / "id"}"\nknown_hosts="{folder / "hosts"}"\n')
+      (folder / COPY_ALL_NAME).touch()  # left from before a reboot
+      real_load = rsyncbackupd.load_config
+      for create_while_running, expected in ((False, ("*.hevc",)), (True, ())):
+        def load(directory, create=create_while_running):
+          if create:
+            (directory / COPY_ALL_NAME).touch()
+          return real_load(directory)
+        with patch.object(rsyncbackupd, "load_config", load), patch.object(Backup, "tick", autospec=True) as tick:
+          self.run_once(folder, {"wpa_state": "COMPLETED", "ssid": "MyNetwork"})
+        self.assertEqual(tick.call_args.args[1].exclude, expected)
+      (folder / COPY_ALL_NAME).unlink()
 
   def test_status_is_kept_out_of_drive_logs(self):
     keys = Path(inspect.getfile(Params)).with_name("params_keys.h").read_text()
