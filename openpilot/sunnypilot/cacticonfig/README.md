@@ -43,6 +43,9 @@ request.
 - It answers only requests made to its own address, and refuses requests that another website makes a browser
   send.
 
+The page itself fetches nothing from elsewhere. One thing makes the device ask the internet: choosing a map region
+reads the list of regions from the map service's repository on GitHub, as sunnypilot's own maps menu does.
+
 ## What it does
 
 - **Status:** the build and its update state, the device, its network, the car it has seen, which services are
@@ -51,6 +54,10 @@ request.
   (`sunnylink/settings_ui.json`), with each setting's title, description, choices and range. Then pages for what
   that list leaves out: what the device shares with comma and with sunnylink, OwnTracks and the rsync backup, the
   last two with their settings files.
+- **Models:** on the Models page, the driving model in use and the ones to choose from, by folder, with a search
+  and favorites; a download as it goes, with a way to cancel it; reading the lists anew and clearing the cache.
+- **Maps:** the region the offline maps are of, choosing another, downloading them again and deleting them; when
+  the last download was started and how long ago. Nothing checks whether there are newer maps to have.
 - **All values:** every saved value the build knows, with its type, flags, default and what is stored now. Values
   that look like passwords or tokens are shown only when asked for, which is noted on the terminal. Any of them can
   be changed or removed by hand.
@@ -69,6 +76,10 @@ it is made, and whether the value fits:
 - **Everything else changes only while offroad:** the sharing switches, the settings files, and values changed by
   hand. To change them in the car, turn on Always Offroad first (Device page); that itself is refused while
   openpilot is engaged or steering.
+- **Models and maps** are asked of openpilot's own model and map managers, as sunnypilot's menus ask them, and
+  the managers do the downloading and checking. A model is chosen only while offroad, which is when its manager
+  runs; so are maps. Neither is asked for while openpilot isn't running: nothing would carry it out. Marking a
+  favorite is possible at any time.
 - **By hand,** only the value's type is checked: a number has to be a number. Nothing checks that openpilot can use
   the value, and the page asks before saving. Requests to the device (restart, power off, uninstall) aren't values
   to set by hand.
@@ -94,6 +105,8 @@ like passwords or tokens are left out of that line.
 | `pages.py` | The settings pages as the browser gets them |
 | `changes.py` | Changing a setting, from a page or by hand |
 | `files.py` | The settings files of OwnTracks and the rsync backup |
+| `models.py` | The driving models: the one in use, the ones to choose from, a download as it goes |
+| `maps.py` | The offline maps: the region, downloading and deleting |
 | `errors.py` | What the server answers a request it won't carry out |
 | `device.py` | What the status page shows, and whether the device is parked, driving or engaged |
 | `live.py` | The device's live messages: its readings, and whether openpilot is engaged |

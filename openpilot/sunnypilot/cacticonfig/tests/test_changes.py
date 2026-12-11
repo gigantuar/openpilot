@@ -17,7 +17,7 @@ from openpilot.sunnypilot.cacticonfig import changes, files, pages, rules, setti
 from openpilot.sunnypilot.cacticonfig.tests.server_case import Answer, ServerTestCase
 from openpilot.sunnypilot.data_controls import CONNECT, FIREHOSE, FROM_BOOT, FROM_LOG, FROM_ROUTE, NEVER, SUNNYLINK, TELEMETRY, TELEMETRY_FROM_ROUTE
 
-PAGES = ["steering", "cruise", "display", "visuals", "toggles", "device", "software", "developer", "models", "sharing", "owntracks", "rsyncbackup"]
+PAGES = ["steering", "cruise", "display", "visuals", "toggles", "device", "software", "developer", "models", "maps", "sharing", "owntracks", "rsyncbackup"]
 OWNTRACKS = '''\
 [broker]
 host = "broker.example.org"   # the broker

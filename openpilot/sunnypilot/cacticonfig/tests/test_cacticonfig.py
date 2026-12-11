@@ -26,7 +26,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot import data_controls
 from openpilot.sunnypilot.cacticonfig import __main__ as launcher
-from openpilot.sunnypilot.cacticonfig import access, device, network, server, settings
+from openpilot.sunnypilot.cacticonfig import access, device, models, network, server, settings
 from openpilot.sunnypilot.cacticonfig.live import STALE, Live
 from openpilot.sunnypilot.cacticonfig.tests.server_case import TOKEN, ServerTestCase
 
@@ -454,6 +454,24 @@ class TestLive(OpenpilotTestCase):
       time.sleep(0.05)
     self.assertEqual([p["name"] for p in (live.get("managerState") or {}).get("processes", [])], ["ui"])
     self.assertIsNone(live.get("deviceState"))
+
+  def test_of_the_model_manager_only_the_download_is_kept(self):
+    live = Live()
+    live.start()
+    self.addCleanup(live.stop)
+    pm = messaging.PubMaster(["modelManagerSP"])
+    deadline = time.monotonic() + 10
+    while live.get("modelManagerSP") is None and time.monotonic() < deadline:
+      msg = messaging.new_message("modelManagerSP")
+      msg.modelManagerSP.init("availableBundles", 3)  # the whole list of models, every second
+      bundle = msg.modelManagerSP.selectedBundle
+      bundle.displayName, bundle.status = "Newest", "downloading"
+      progress = bundle.init("models", 2)[0].artifact.downloadProgress
+      progress.status, progress.progress, progress.speed = "downloading", 40., 2e6
+      pm.send("modelManagerSP", msg)
+      time.sleep(0.05)
+    self.assertEqual(list(live.get("modelManagerSP") or {}), ["selectedBundle"])
+    self.assertEqual(models._download(live), {"name": "Newest", "state": "downloading", "percent": 20., "speed": 2e6})
 
 
 class TestLauncher(OpenpilotTestCase):
