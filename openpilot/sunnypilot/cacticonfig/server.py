@@ -22,7 +22,7 @@ from typing import Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from openpilot.common.params import Params
-from openpilot.sunnypilot.cacticonfig import changes, device, files, maps, models, pages, settings
+from openpilot.sunnypilot.cacticonfig import actions, changes, device, files, maps, models, pages, settings
 from openpilot.sunnypilot.cacticonfig.access import Access, TooManyAttempts
 from openpilot.sunnypilot.cacticonfig.errors import NotFound, Refused, not_now
 from openpilot.sunnypilot.cacticonfig.files import ConfigFile
@@ -128,6 +128,13 @@ class Site:
         raise Refused("nothing to change was given")
     elif path.startswith(SETTINGS) or path == pages.COPY_ALL:
       done = changes.change(self.params, self.live, self.files, path, data.get("value"))
+    elif path.startswith(actions.PATH):
+      item = pages.find(pages.pages(self.params, self.live, self.files), path)
+      if item is None:
+        raise NotFound
+      answer = actions.run(self.params, item, data)
+      self.note(f"{who}  {answer['done']}")  # a pairing link stays off the terminal
+      return answer
     elif path.startswith(f"{MODELS}/"):
       done = models.act(self.params, self.live, path.removeprefix(f"{MODELS}/"), data)
     elif path.startswith(f"{MAPS}/"):

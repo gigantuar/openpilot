@@ -55,17 +55,33 @@ function failed(e, what) {
   if (!(e instanceof SignedOut)) say(e instanceof TypeError ? `${what}: no answer from the device.` : `${what}: ${e.message}`, "bad");
 }
 
-function ask(title, text, yes) {
-  // a question to agree to before a change is made
+function ask(title, text, yes, typed, danger) {
+  // a question to agree to before a change is made. With `typed`, a word has to be typed as well, and the answer is what was typed
   return new Promise(resolve => {
     const done = answer => { askDialog.onclose = null; askDialog.close(); resolve(answer); };
-    askDialog.replaceChildren(
+    const agree = h("button", {class: danger ? "danger" : "primary", disabled: Boolean(typed), onclick: () => done(typed ? word.value : true)}, yes);
+    const word = typed ? h("input", {type: "text", "aria-label": `Type ${typed}`, autocapitalize: "none", autocomplete: "off", autocorrect: "off", spellcheck: "false",
+      oninput: () => { agree.disabled = word.value.trim() !== typed; }}) : null;
+    askDialog.replaceChildren(...[
       h("h2", null, title),
       h("p", null, text),
-      h("div", {class: "buttons"}, h("button", {onclick: () => done(false)}, "Cancel"), h("button", {class: "primary", onclick: () => done(true)}, yes)));
+      typed ? h("p", null, `Type “${typed}” to go on:`) : null,
+      word,
+      h("div", {class: "buttons"}, h("button", {onclick: () => done(false)}, "Cancel"), agree)].filter(Boolean));
     askDialog.onclose = () => resolve(false);  // Escape
     askDialog.showModal();
   });
+}
+
+function showLink(title, text, link) {
+  askDialog.onclose = null;
+  askDialog.replaceChildren(
+    h("h2", null, title),
+    h("p", null, text),
+    h("p", null, h("a", {href: link, target: "_blank", rel: "noopener noreferrer"}, "Open the link")),
+    h("textarea", {class: "mono", readonly: true, rows: "4", "aria-label": "The link", onfocus: e => e.target.select()}, link),
+    h("div", {class: "buttons"}, h("button", {class: "primary", onclick: () => askDialog.close()}, "Close")));
+  askDialog.showModal();
 }
 
 function size(bytes) {
@@ -223,7 +239,44 @@ async function change(item, value) {
   if (control) control.focus();
 }
 
+async function runAction(item, value) {
+  // one of the device's functions: asked first if it has a question, then sent, then the pages are read anew
+  if (item.text && !value) return;
+  let typed;
+  if (item.ask) {
+    typed = await ask(`${item.title}?`, item.ask.replace("{value}", () => value || ""), item.label, item.typed, item.danger);
+    if (typed === false) return;
+  }
+  try {
+    const answer = await api(item.path, {value, typed: typeof typed === "string" ? typed : undefined});
+    if (answer.link) showLink(item.title, answer.text, answer.link);
+    else say(`${item.title}: asked.`, "ok");
+  } catch (e) {
+    failed(e, item.title);
+  }
+  await loadPages(true);
+}
+
+function actionControl(item) {
+  const off = !item.enabled;
+  let input = null;
+  if (item.choices) {
+    input = h("select", {"aria-label": item.title, disabled: off},
+      item.choices.options.includes(item.choices.value) ? null : h("option", {value: "", selected: true, disabled: true}, item.choices.value || "not set"),
+      item.choices.options.map(option => h("option", {value: option, selected: option === item.choices.value}, option)));
+  } else if (item.text) {
+    input = h("input", {type: "text", "aria-label": item.title, placeholder: item.text.placeholder, value: item.text.value, disabled: off,
+      autocapitalize: "none", autocomplete: "off", autocorrect: "off", spellcheck: "false"});
+  }
+  return h("span", {class: "action"},
+    item.value ? h("span", {class: "dim"}, item.value) : null,
+    input,
+    h("button", {"data-path": item.path, class: item.danger ? "danger" : "", disabled: off,
+      onclick: () => runAction(item, input ? input.value.trim() : undefined)}, item.label));
+}
+
 function control(item) {
+  if (item.widget === "action") return actionControl(item);
   const common = {"data-path": item.path, "aria-label": item.title, disabled: !item.enabled};
   if (item.widget === "toggle") {
     return h("input", {...common, type: "checkbox", class: "switch", checked: item.value, onchange: e => change(item, e.target.checked)});

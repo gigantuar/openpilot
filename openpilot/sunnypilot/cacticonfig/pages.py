@@ -10,12 +10,13 @@ out: what the device shares, OwnTracks and the rsync backup. The browser decides
 here, and a change is checked against the same pages when it arrives.
 """
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 from openpilot.common.params import ParamKeyType, Params
 from openpilot.sunnypilot import data_controls
-from openpilot.sunnypilot.cacticonfig import files
+from openpilot.sunnypilot.cacticonfig import actions, files
 from openpilot.sunnypilot.cacticonfig.device import row, state
 from openpilot.sunnypilot.cacticonfig.files import ConfigFile
 from openpilot.sunnypilot.cacticonfig.live import Live
@@ -155,7 +156,7 @@ def _own(key: str, title: str, description: str, ctx: Context, rules: list[Rule]
   return setting({"key": key, "widget": "toggle", "title": title, "description": description, "enablement": [OFFROAD_ONLY, *rules]}, ctx, [], [])
 
 
-def _sharing(ctx: Context) -> Model:
+def _sharing(ctx: Context, live: Live) -> Model:
   connect, firehose, sunnylink, telemetry = data_controls.CONNECT, data_controls.FIREHOSE, data_controls.SUNNYLINK, data_controls.TELEMETRY
   titles = {connect: "comma connect", firehose: "firehose", sunnylink: "sunnylink", telemetry: "sunnylink telemetry"}
   ctx = replace(ctx, titles=ctx.titles | titles)
@@ -170,6 +171,7 @@ def _sharing(ctx: Context) -> Model:
                                        "off stay on the device.", ctx, []),
         _own(firehose, titles[firehose], "Full logs and video of the drives, the device's own logs and statistics, and live data and " +
                                          "video in comma connect.", ctx, [param(connect, True)]),
+        actions.pair_connect(ctx),
       ]},
       {"title": "sunnylink", "description": "", "available": True, "groups": [], "items": [
         _own(sunnylink, titles[sunnylink], "The connection to sunnylink: its site can read and change the settings it shows. Turning it " +
@@ -177,6 +179,7 @@ def _sharing(ctx: Context) -> Model:
         _own(telemetry, titles[telemetry], "Everything else sunnylink receives: uploads, files it asks for, device logs, statistics, " +
                                            "live data and video, and remote SSH. It can be off before sunnylink comes on.", ctx, []),
         _own("EnableSunnylinkUploader", "sunnylink uploader", "Uploads drives to sunnylink.", ctx, [param(telemetry, True)]),
+        *actions.sunnylink(ctx, live),
       ]},
     ],
   }
@@ -237,18 +240,22 @@ def _rsyncbackup(ctx: Context, file: ConfigFile) -> Model:
 def pages(params: Params, live: Live, config_files: dict[str, ConfigFile]) -> Model:
   now = state(params, live)
   ctx = context(params, now)
-  out = []
+  # the device's functions, on the pages where its own menus have them (actions.py)
+  functions: dict[str, Callable[[], list[Model]]] = {
+    "device": lambda: [actions.power(ctx, live)], "software": lambda: actions.updates(ctx, live), "developer": lambda: [actions.ssh_keys(ctx)]}
+  out: list[Model] = []
   for panel in sorted(schema().get("panels", []), key=lambda panel: panel.get("order", 0)):
-    out.append({"id": panel.get("id", ""), "label": panel.get("label", ""), "description": panel.get("description", ""),
-                "sections": [_section(section, ctx) for section in panel.get("sections", [])]})
+    page = {"id": panel.get("id", ""), "label": panel.get("label", ""), "description": panel.get("description", ""),
+            "sections": [_section(section, ctx) for section in panel.get("sections", [])] + functions.get(panel.get("id"), list)()}
     if panel.get("id") == "models":
-      out[-1]["block"] = "models"  # the models themselves, which the page reads on their own (models.py)
+      page["block"] = "models"  # the models themselves, which the page reads on their own (models.py)
+    out.append(page)
   vehicle = (schema().get("vehicle_settings") or {}).get(ctx.capabilities.get("brand") or "")
   if vehicle:
     out.append({"id": "vehicle", "label": "Vehicle", "description": vehicle.get("description", ""),
                 "sections": [_section(vehicle | {"description": ""}, ctx)]})
   out.append({"id": "maps", "label": "Maps", "description": "Offline maps, for speed limits and road names from the map.", "sections": [], "block": "maps"})
-  out += [_sharing(ctx), _owntracks(ctx, config_files["owntracks"]), _rsyncbackup(ctx, config_files["rsyncbackup"])]
+  out += [_sharing(ctx, live), _owntracks(ctx, config_files["owntracks"]), _rsyncbackup(ctx, config_files["rsyncbackup"])]
   return {"state": now, "pages": out}
 
 

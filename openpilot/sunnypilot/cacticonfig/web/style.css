@@ -181,6 +181,11 @@ details[open] summary { margin-bottom: 8px; }
 .setting select { max-width: 100%; }
 .number { display: flex; align-items: center; gap: 8px; }
 .number input { width: 104px; }
+.action { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.action input[type=text] { width: 170px; }
+.action select { max-width: 220px; }
+button.danger { border-color: var(--bad); color: var(--bad); }
+#ask input[type=text], #ask textarea { width: 100%; box-sizing: border-box; }
 
 button.key {
   margin-left: 8px;

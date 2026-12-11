@@ -473,6 +473,25 @@ class TestLive(OpenpilotTestCase):
     self.assertEqual(list(live.get("modelManagerSP") or {}), ["selectedBundle"])
     self.assertEqual(models._download(live), {"name": "Newest", "state": "downloading", "percent": 20., "speed": 2e6})
 
+  def test_whether_the_car_is_on_and_how_a_backup_goes(self):
+    live = Live()
+    live.start()
+    self.addCleanup(live.stop)
+    pm = messaging.PubMaster(["pandaStates", "backupManagerSP"])
+    deadline = time.monotonic() + 10
+    while (live.get("pandaStates") is None or live.get("backupManagerSP") is None) and time.monotonic() < deadline:
+      msg = messaging.new_message("pandaStates", 2)
+      msg.pandaStates[1].ignitionCan = True
+      pm.send("pandaStates", msg)
+      msg = messaging.new_message("backupManagerSP")
+      msg.backupManagerSP.backupStatus, msg.backupManagerSP.backupProgress, msg.backupManagerSP.lastError = "inProgress", 40., "none"
+      msg.backupManagerSP.init("backupHistory", 3)
+      pm.send("backupManagerSP", msg)
+      time.sleep(0.05)
+    self.assertEqual(live.get("pandaStates"), {"ignition": True})
+    self.assertEqual(live.get("backupManagerSP"),
+                     {"backupStatus": "inProgress", "restoreStatus": "idle", "backupProgress": 40., "restoreProgress": 0., "lastError": "none"})
+
 
 class TestLauncher(OpenpilotTestCase):
   def run_main(self, *args: str, address: str | None = "127.0.0.1") -> tuple[int, str, str]:
