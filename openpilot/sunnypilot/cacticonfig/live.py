@@ -9,13 +9,28 @@ isn't running there are no messages, and every reading is None.
 """
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from openpilot.cereal import messaging
 
-SERVICES = ("deviceState", "managerState", "selfdriveState", "selfdriveStateSP", "modelManagerSP")
-# The parts kept of a message that is large: the model manager sends its whole list of models every second
-PARTS = {"modelManagerSP": ("selectedBundle",)}
+SERVICES = ("deviceState", "managerState", "selfdriveState", "selfdriveStateSP", "modelManagerSP", "backupManagerSP", "pandaStates")
+
+
+def _ignition(states: Any) -> dict[str, Any]:
+  return {"ignition": any(state.ignitionLine or state.ignitionCan for state in states)}
+
+
+def _parts(*names: str) -> Callable[[Any], dict[str, Any]]:
+  return lambda message: {name: value for name, value in message.to_dict().items() if name in names}
+
+
+# What is kept of a message that is large or a list: the model manager sends its whole list of models every second
+KEPT: dict[str, Callable[[Any], dict[str, Any]]] = {
+  "modelManagerSP": lambda message: {"selectedBundle": message.selectedBundle.to_dict()},
+  "backupManagerSP": _parts("backupStatus", "restoreStatus", "backupProgress", "restoreProgress", "lastError"),
+  "pandaStates": _ignition,
+}
 POLL = 0.5  # s between looks: only the latest message of each service is taken
 STALE = 5.  # s after which a message no longer counts
 
@@ -43,9 +58,8 @@ class Live:
       now = time.monotonic()
       for service in SERVICES:
         if sm.updated[service]:
-          message = sm[service]
-          parts = PARTS.get(service)
-          self.put(service, message.to_dict() if parts is None else {part: getattr(message, part).to_dict() for part in parts}, now)
+          kept = KEPT.get(service)
+          self.put(service, sm[service].to_dict() if kept is None else kept(sm[service]), now)
 
   def put(self, service: str, message: dict[str, Any], now: float | None = None) -> None:
     with self._lock:

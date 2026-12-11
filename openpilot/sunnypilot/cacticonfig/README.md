@@ -43,8 +43,9 @@ request.
 - It answers only requests made to its own address, and refuses requests that another website makes a browser
   send.
 
-The page itself fetches nothing from elsewhere. One thing makes the device ask the internet: choosing a map region
-reads the list of regions from the map service's repository on GitHub, as sunnypilot's own maps menu does.
+The page itself fetches nothing from elsewhere. Two things make the device ask the internet, each as sunnypilot's
+own menus do: choosing a map region reads the list of regions from the map service's repository on GitHub, and
+taking the SSH keys of a GitHub account reads them from GitHub.
 
 ## What it does
 
@@ -58,6 +59,10 @@ reads the list of regions from the map service's repository on GitHub, as sunnyp
   and favorites; a download as it goes, with a way to cancel it; reading the lists anew and clearing the cache.
 - **Maps:** the region the offline maps are of, choosing another, downloading them again and deleting them; when
   the last download was started and how long ago. Nothing checks whether there are newer maps to have.
+- **The device's functions,** on the pages where its own menus have them: restart, power off and resetting the
+  calibration (Device); checking for an update, downloading and installing one, the branch updates are taken from,
+  and uninstalling (Software); the SSH keys of a GitHub account (Developer); the pairing links for comma connect
+  and sunnylink, and sunnylink's backup and restore of the settings (Data sharing).
 - **All values:** every saved value the build knows, with its type, flags, default and what is stored now. Values
   that look like passwords or tokens are shown only when asked for, which is noted on the terminal. Any of them can
   be changed or removed by hand.
@@ -80,6 +85,12 @@ it is made, and whether the value fits:
   the managers do the downloading and checking. A model is chosen only while offroad, which is when its manager
   runs; so are maps. Neither is asked for while openpilot isn't running: nothing would carry it out. Marking a
   favorite is possible at any time.
+- **The device's functions** are carried out as its menus do it: a request that openpilot's manager acts on, a
+  signal to the updater, or the values the menu writes. They are offered only while offroad, and one that changes
+  something asks first. Power off isn't offered while the car is on, and the update functions wait while the updater
+  is busy. **Uninstall erases the device** and takes typing the word. SSH keys are replaced only by an answer from GitHub that is a list of keys:
+  otherwise the ones on the device are kept. A pairing link changes nothing on the device, so it can be made at any
+  time; it is shown in the browser and never printed on the terminal.
 - **By hand,** only the value's type is checked: a number has to be a number. Nothing checks that openpilot can use
   the value, and the page asks before saving. Requests to the device (restart, power off, uninstall) aren't values
   to set by hand.
@@ -107,6 +118,7 @@ like passwords or tokens are left out of that line.
 | `files.py` | The settings files of OwnTracks and the rsync backup |
 | `models.py` | The driving models: the one in use, the ones to choose from, a download as it goes |
 | `maps.py` | The offline maps: the region, downloading and deleting |
+| `actions.py` | The device's functions: power, updates, uninstall, SSH keys, pairing, sunnylink's backups |
 | `errors.py` | What the server answers a request it won't carry out |
 | `device.py` | What the status page shows, and whether the device is parked, driving or engaged |
 | `live.py` | The device's live messages: its readings, and whether openpilot is engaged |
