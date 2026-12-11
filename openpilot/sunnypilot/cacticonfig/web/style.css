@@ -271,6 +271,42 @@ th, td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line); vertical
 .settings .title { display: block; color: var(--dim); font-size: 13px; }
 .settings .value { max-width: 420px; overflow-wrap: anywhere; }
 
+/* logs */
+
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 10px; }
+.tabs a { padding: 6px 12px; border-radius: 8px; color: var(--dim); text-decoration: none; }
+.tabs a[aria-current] { background: var(--card); color: var(--text); }
+.follow { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+.controls .follow input { flex: none; min-width: 0; }
+.log-status { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; min-height: 34px; margin-bottom: 6px; }
+.lines { width: 100%; }
+.lines td { padding: 3px 10px 3px 0; font-size: 13px; }
+.lines .when, .lines .level, .lines .source { white-space: nowrap; color: var(--dim); }
+.lines .text { width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.lines .opens { cursor: pointer; }
+.lines .opens:hover { background: var(--card); }
+.lines .level-warning .level, .lines .level-warning .text { color: var(--warn); }
+.lines .level-error .level, .lines .level-error .text, .lines .level-critical .level, .lines .level-critical .text { color: var(--bad); }
+.lines .more { margin: 4px 0 6px; color: var(--text); }
+.lines .more pre { margin: 4px 0 0; white-space: pre-wrap; }
+pre.console {
+  max-height: 60vh;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+pre.console.tall { max-height: none; height: calc(100vh - 260px); min-height: 240px; background: var(--card); }
+.files { list-style: none; margin: 8px 0 0; padding: 0; }
+.files li { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 6px; }
+.logs .card { margin-bottom: 14px; }
+
 .chip {
   display: inline-block;
   margin: 0 4px 2px 0;
@@ -328,7 +364,13 @@ pre.value {
 .sign-in button { width: 100%; }
 
 @media (max-width: 700px) {
-  header { gap: 10px; padding: 8px 12px; }
+  header { flex-wrap: wrap; gap: 6px 10px; padding: 8px 12px; }
+  header nav { order: 1; width: 100%; }
+  header .badge { margin-left: auto; }
+  .lines, .lines tbody, .lines tr { display: block; }
+  .lines tr { padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .lines td { display: inline; padding: 0 8px 0 0; border: 0; }
+  .lines td.text { display: block; padding: 2px 0 0; }
   main { padding: 12px; }
   .extra { display: none; }
   .pages { grid-template-columns: minmax(0, 1fr); }
