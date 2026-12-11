@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
 from openpilot.selfdrive.ui.mici.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL_WIDTH
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import ConfidenceBall
+from openpilot.selfdrive.ui.sunnypilot.mici.onroad.parked_notices import ParkedNotices
 from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import FontWeight, gui_app, MousePos, MouseEvent, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.widgets.label import UnifiedLabel
@@ -187,6 +188,7 @@ class AugmentedRoadView(CameraView):
     self._driver_state_renderer = DriverStateRenderer(background=False)
     self._status = StatusFade(0.1)
     self._confidence_ball = ConfidenceBall()
+    self._parked_notices = ParkedNotices()
     self._offroad_label = UnifiedLabel("start the car", 46, FontWeight.DISPLAY,
                                        text_color=rl.Color(255, 255, 255, 255),
                                        alignment=TextAlignment.LEFT,
@@ -293,6 +295,7 @@ class AugmentedRoadView(CameraView):
 
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
+    self._parked_notices.render(self._content_rect, alert_to_render is not None)
     if show_navigation:
       self._navigation.render(rl.Rectangle(self._content_rect.x + self._content_rect.width, self.rect.y, PANEL_WIDTH, self.rect.height))
 

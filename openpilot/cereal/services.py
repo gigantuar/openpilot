@@ -38,7 +38,7 @@ _services: dict[str, tuple] = {
   "radarTracks": (True, 20.),
   "sendcan": (True, 100., 139, QueueSize.MEDIUM),
   "logMessage": (True, 0., None, QueueSize.BIG),
-  "errorLogMessage": (True, 0., 1, QueueSize.BIG),
+  "errorLogMessage": (True, 0., None, QueueSize.BIG),  # like logMessage, kept out of qlogs
   "extrinsicsCalibration": (True, 4., 4),
   "lateralTorqueParameters": (True, 4., 1),
   "lateralDelay": (True, 4., 1),
@@ -96,6 +96,10 @@ _services: dict[str, tuple] = {
   "liveMapDataSP": (True, 1., 1),
   "modelDataV2SP": (True, 20., 10, QueueSize.BIG),
   "gpsLocationSP": (True, 20., 20),
+
+  # this fork
+  "ownTracksCatchup": (False, 4.),
+  "rsyncBackupState": (False, 1.),
 
   # debug
   "uiDebug": (True, 0., 1),
