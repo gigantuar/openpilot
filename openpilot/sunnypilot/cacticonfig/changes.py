@@ -32,6 +32,8 @@ from openpilot.sunnypilot.cacticonfig.settings import sensitive, stored
 SHARING = (data_controls.CONNECT, data_controls.FIREHOSE, data_controls.SUNNYLINK, data_controls.TELEMETRY)
 # Requests to the device, not settings: turning one on restarts it, powers it off or removes openpilot
 ACTIONS = ("DoReboot", "DoShutdown", "DoUninstall")
+# The switch on the device's screen that starts this page's own server
+SCREEN_ONLY = ("CactiConfigEnabled",)
 STARTING_POINT = "Where a switch's sharing starts. Changed by hand, it can send what was recorded while the switch was off."
 CAUTIONS = {key: STARTING_POINT for keys in (data_controls.FROM_ROUTE, data_controls.FROM_BOOT, data_controls.FROM_LOG) for key in keys.values()} | \
            dict.fromkeys((data_controls.TELEMETRY_FROM_ROUTE, data_controls.TELEMETRY_FROM_BOOT, data_controls.TELEMETRY_FROM_LOG), STARTING_POINT)
@@ -154,6 +156,8 @@ def by_hand(params: Params, live: Live, key: str) -> dict[str, Any]:
   reasons = []
   if key in ACTIONS:
     reasons.append("this is a request to the device, not a setting")
+  elif key in SCREEN_ONLY:
+    reasons.append("this switch is on the device's screen only")
   elif not state(params, live)["offroad"]:
     reasons.append(OFFROAD_ONLY)
   return {"editable": not reasons, "reasons": reasons, "caution": CAUTIONS.get(key, "")}

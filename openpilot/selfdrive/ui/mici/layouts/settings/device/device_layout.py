@@ -22,6 +22,7 @@ from openpilot.system.athena.registration import UNREGISTERED_DONGLE_ID
 from openpilot.selfdrive.ui.sunnypilot.mici.widgets.owntracks_toggle import OwnTracksToggle
 from openpilot.selfdrive.ui.sunnypilot.mici.widgets.rsync_backup_toggle import RsyncBackupToggle
 from openpilot.selfdrive.ui.sunnypilot.mici.widgets.data_controls import comma_connect_toggle, firehose_toggle
+from openpilot.selfdrive.ui.sunnypilot.mici.widgets.cacticonfig import CactiConfigLinkButton, CactiConfigToggle
 
 
 class ReviewTermsPage(TermsPage, NavScroller):
@@ -193,12 +194,13 @@ class DeviceLayoutMici(NavScroller):
     record_mic.set_enabled(lambda: not ui_state.engaged)
     owntracks_toggle = OwnTracksToggle()
     rsync_backup_toggle = RsyncBackupToggle()
+    cacticonfig_toggle = CactiConfigToggle()
     connect_toggle = comma_connect_toggle()
     firehose = firehose_toggle(connect_toggle)
     self._pairing_button.set_enabled(connect_toggle.is_on)
     self._param_toggles = (("CommaConnectEnabled", connect_toggle), ("CommaFirehoseEnabled", firehose),
                            ("RecordFront", record_front), ("RecordAudio", record_mic), ("OwnTracksEnabled", owntracks_toggle),
-                           ("RsyncBackupEnabled", rsync_backup_toggle))
+                           ("RsyncBackupEnabled", rsync_backup_toggle), ("CactiConfigEnabled", cacticonfig_toggle))
 
     regulatory_btn = BigButton("regulatory info", "", gui_app.texture("icons_mici/settings/device/info.png", 64, 64))
     regulatory_btn.set_click_callback(self._on_regulatory)
@@ -218,6 +220,8 @@ class DeviceLayoutMici(NavScroller):
 
     self._scroller.add_widgets([
       DeviceInfoLayoutMici(),
+      cacticonfig_toggle,
+      CactiConfigLinkButton(),
       self._pairing_button,
       connect_toggle,
       firehose,

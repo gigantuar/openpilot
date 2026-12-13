@@ -87,6 +87,7 @@ HIDDEN_PARAMS = {
   data_controls.TELEMETRY_FROM_BOOT,
   data_controls.TELEMETRY_FROM_LOG,
   data_controls.TELEMETRY_FROM_ROUTE,
+  "CactiConfigEnabled",  # starts a web server on the device: its switch is on the device's screen only
 }
 BLOCKED_PARAMS |= HIDDEN_PARAMS
 

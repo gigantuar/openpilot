@@ -50,9 +50,12 @@ HEADERS = {  # on every answer
 }
 SIGN_IN_MESSAGES = {
   HTTPStatus.OK: "",
-  HTTPStatus.UNAUTHORIZED: "That isn't the token. It is on the terminal that started CactiConfig.",
+  HTTPStatus.UNAUTHORIZED: "That isn't the token. It is {place}.",
   HTTPStatus.TOO_MANY_REQUESTS: "Too many wrong tokens. Wait a minute, then try again.",
 }
+# Where the token is to be found, by how CactiConfig was started
+ON_TERMINAL = "on the terminal that started CactiConfig"
+ON_SCREEN = "on the device's screen, in Device settings under CactiConfig link"
 
 
 def say(text: str) -> None:
@@ -63,12 +66,13 @@ class Site:
   """What the server serves from: the device's settings, its live messages and who may see them."""
 
   def __init__(self, params: Params, live: Live, access: Access, verbose: bool = False, note: Callable[[str], None] = say,
-               config_files: tuple[ConfigFile, ...] | None = None):
+               config_files: tuple[ConfigFile, ...] | None = None, token_place: str = ON_TERMINAL):
     self.params = params
     self.live = live
     self.access = access
     self.verbose = verbose
     self._note = note
+    self.token_place = token_place
     self.files = {file.id: file for file in config_files or (files.owntracks_file(), files.rsyncbackup_file())}
     self.regions = maps.Regions()
     self.address: str | None = None  # where the server listens, once it does
@@ -184,14 +188,14 @@ class Handler(BaseHTTPRequestHandler):
   def _redirect(self, location: str, headers: dict[str, str] | None = None) -> None:
     self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": location, **(headers or {})})
 
-  def _file(self, name: str, status: HTTPStatus = HTTPStatus.OK, replace: tuple[str, str] | None = None) -> None:
+  def _file(self, name: str, status: HTTPStatus = HTTPStatus.OK, replace: dict[str, str] | None = None) -> None:
     """One of the page's own files. Only names found in web/ when the server started are served."""
     if name not in self.app.files:
       self._error(HTTPStatus.NOT_FOUND, "not found")
       return
     body = (WEB / name).read_bytes()
-    if replace is not None:
-      body = body.replace(replace[0].encode(), replace[1].encode())
+    for mark, text in (replace or {}).items():
+      body = body.replace(mark.encode(), text.encode())
     self._send(status, body, CONTENT_TYPES[Path(name).suffix])
 
   def _session(self) -> str | None:
@@ -218,7 +222,8 @@ class Handler(BaseHTTPRequestHandler):
     self._redirect("/", {"Set-Cookie": f"{COOKIE}={session}; Path=/; HttpOnly; SameSite=Strict"})
 
   def _sign_in_page(self, status: HTTPStatus = HTTPStatus.OK) -> None:
-    self._file("login.html", status, ("<!--message-->", SIGN_IN_MESSAGES[status]))
+    place = self.app.site.token_place
+    self._file("login.html", status, {"<!--place-->": place, "<!--message-->": SIGN_IN_MESSAGES[status].format(place=place)})
 
   def _body(self) -> bytes | None:
     try:

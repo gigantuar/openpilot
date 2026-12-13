@@ -130,6 +130,13 @@ class TestSignIn(ServerTestCase):
       self.assertNotIn("Set-Cookie", answer.headers)
       assert "Too many" in answer.text
 
+  def test_renewing_ends_every_session(self):
+    session = self.sign_in()
+    self.assertEqual(self.get("/api/overview", session=session).status, 200)
+    self.site.access.renew()
+    self.assertEqual(self.get("/api/overview", session=session).status, 401)
+    self.assertEqual(self.get("/api/overview", session=self.sign_in()).status, 200)  # the token is the same
+
   def test_a_session_from_another_run_is_refused(self):
     other = access.Access(TOKEN).sign_in(TOKEN)
     self.assertEqual(self.get("/api/overview", session=other).status, 401)

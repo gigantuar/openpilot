@@ -3,11 +3,30 @@
 A web page served by the device itself, for looking at its status and changing its settings from a browser on the
 same Wi-Fi network. Nothing goes through a server elsewhere: the browser talks to the device directly.
 
-It runs only while you run it. The manager never starts it, and nothing of it runs unless you start it.
+It runs only while you run it: nothing of it runs unless you start it, from the device's screen or over SSH.
 
 ## Starting it
 
-Over SSH, with the device on Wi-Fi:
+### From the device's screen
+
+On the comma four, in Device settings:
+
+- **cacticonfig** is the switch. Its second line says what it is doing: the address it serves on, "waiting for
+  wi-fi", "port in use" when a copy started over SSH already has the port, or "not running" if it stopped by
+  itself (turn the switch off and on). It stays on, parked or driving, until you turn it off or the device
+  restarts: a restart always leaves it off.
+- **cacticonfig link**, next to it, can be opened while the page is served. It shows a QR code that opens the page
+  already signed in; a swipe shows the web address and the token to type instead.
+
+It follows the device's Wi-Fi address: when the device joins another network or becomes the hotspot, it serves
+there, and the link pages show the new address. A browser signed in on the old address signs in again on the new
+one; the token stays the same for as long as the switch is on. So away from home, turn on the device's hotspot, join it with a
+phone, and scan the code. The switch is on the screen only: it can't be turned from sunnylink or from the page
+itself, and it isn't part of a settings backup.
+
+### Over SSH
+
+With the device on Wi-Fi:
 
 ```
 /data/openpilot/cacticonfig.sh
@@ -38,6 +57,11 @@ request.
 - A new token is made each time it starts and is kept in memory only: it ends with the server. Anyone on the
   network who has the token can use the page; nobody else gets anything of the device. After five wrong tokens in
   a minute, signing in is held for a minute.
+- Started from the screen, the token is shown on the screen only, to whoever can open the link pages there. It is
+  never printed, and it isn't in the settings store: the screen reads it from a file in memory that only the
+  device's own user can read.
+- As the hotspot, the device is reached by whoever knows the hotspot's password. Set one of your own before using
+  the page that way.
 - The page is plain HTTP: someone on the same network who captures its traffic can read it. Use it on a network
   you trust.
 - It answers only requests made to its own address, and refuses requests that another website makes a browser
@@ -106,7 +130,8 @@ it is made, and whether the value fits:
   noted on the terminal.
 
 Every change is printed on the terminal that started CactiConfig, with the address it came from. Values that look
-like passwords or tokens are left out of that line.
+like passwords or tokens are left out of that line. Started from the screen, these lines go to the console of
+openpilot's manager, which the Logs view shows; they aren't saved.
 
 Looking at the logs changes nothing on the device. They are shown as they were written: a log can name the device,
 its networks and addresses, and OwnTracks' troubleshooting log holds positions.
@@ -115,7 +140,9 @@ its networks and addresses, and OwnTracks' troubleshooting log holds positions.
 
 | File | What it is |
 | --- | --- |
-| `__main__.py` | Starts the server and prints where to open it |
+| `__main__.py` | Starts the server over SSH and prints where to open it |
+| `cacticonfigd.py` | The server as started from the screen: it follows the Wi-Fi address |
+| `status.py` | What that server tells the screen: whether it serves, where, and the token |
 | `server.py` | The web server and its checks |
 | `access.py` | The token and the sign-in |
 | `settings.py` | Every saved value, as stored, and the device's settings list |
@@ -131,4 +158,5 @@ its networks and addresses, and OwnTracks' troubleshooting log holds positions.
 | `device.py` | What the status page shows, and whether the device is parked, driving or engaged |
 | `live.py` | The device's live messages: its readings, and whether openpilot is engaged |
 | `network.py` | The Wi-Fi address |
+| `../../selfdrive/ui/sunnypilot/mici/widgets/cacticonfig.py` | The switch and the link pages on the comma four's screen |
 | `web/` | The page: plain HTML, CSS and JavaScript, with nothing fetched from elsewhere |
