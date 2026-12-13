@@ -7,7 +7,6 @@ See the LICENSE.md file in the root directory for more details.
 Starts CactiConfig on the device's Wi-Fi address and prints where to open it. Ctrl-C stops it.
 """
 import argparse
-import ipaddress
 import select
 import signal
 import sys
@@ -18,10 +17,8 @@ from collections.abc import Callable
 from openpilot.common.params import Params
 from openpilot.sunnypilot.cacticonfig.access import Access, show
 from openpilot.sunnypilot.cacticonfig.live import Live
-from openpilot.sunnypilot.cacticonfig.network import WIFI_INTERFACE, interface_address
+from openpilot.sunnypilot.cacticonfig.network import DEFAULT_PORT, WIFI_INTERFACE, everywhere, interface_address
 from openpilot.sunnypilot.cacticonfig.server import Server, Site
-
-DEFAULT_PORT = 8282
 
 
 def _stop(signum, frame) -> None:
@@ -45,13 +42,6 @@ def _watch(fd: int, stop: Callable[[], None], every: float = 1.) -> None:
   stop()
 
 
-def _everywhere(host: str) -> bool:
-  try:
-    return ipaddress.ip_address(host).is_unspecified
-  except ValueError:
-    return False
-
-
 def main() -> int:
   parser = argparse.ArgumentParser(prog="cacticonfig", description="A web page for this device's settings, served on its Wi-Fi address.")
   parser.add_argument("--host", help="the address to serve on (default: the Wi-Fi address)")
@@ -63,7 +53,7 @@ def main() -> int:
   if host is None:
     print(f"No Wi-Fi address ({WIFI_INTERFACE}): connect the device to Wi-Fi first, or give an address with --host.", file=sys.stderr)
     return 1
-  if _everywhere(host):
+  if everywhere(host):
     print(f"{host} stands for every address. CactiConfig serves on one: give the device's own with --host.", file=sys.stderr)
     return 1
 

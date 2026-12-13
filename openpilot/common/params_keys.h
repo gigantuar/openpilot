@@ -327,4 +327,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // rsync backup (server settings live in /data/rsyncbackup/config.toml, never here)
     {"RsyncBackupEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"RsyncBackupStatus", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
+
+    // CactiConfig's switch on the device's screen: off again at every start, and set on the device only
+    {"CactiConfigEnabled", {CLEAR_ON_MANAGER_START | DONT_LOG, BOOL}},
 };
