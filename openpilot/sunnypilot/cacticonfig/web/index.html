@@ -3,6 +3,9 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" data-scheme="light">
+<meta name="theme-color" content="#16211c" media="(prefers-color-scheme: dark)" data-scheme="dark">
+<script src="/static/theme.js"></script>
 <title>CactiConfig</title>
 <link rel="icon" type="image/png" href="/static/logo.png">
 <link rel="stylesheet" href="/static/style.css">
@@ -10,14 +13,19 @@
 </head>
 <body>
 <header>
-  <span class="brand"><img src="/static/logo.png" alt="" width="30" height="30">CactiConfig</span>
-  <nav>
+  <a class="brand" href="#status"><img src="/static/logo.png" alt="" width="30" height="30">CactiConfig</a>
+  <nav aria-label="Pages">
     <a href="#status">Status</a>
     <a href="#settings">Settings</a>
     <a href="#all">All values</a>
     <a href="#logs">Logs</a>
   </nav>
   <span id="state" class="badge" hidden></span>
+  <div id="scheme" class="scheme" role="group" aria-label="Color scheme">
+    <button type="button" data-scheme="auto" aria-label="Color scheme: as the system has it" title="Light or dark, as the system has it"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path class="fill" d="M8 2.5a5.5 5.5 0 0 0 0 11z"/></svg></button>
+    <button type="button" data-scheme="light" aria-label="Color scheme: light" title="Light"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="3"/><path d="M8 1v1.5M8 13.5V15M1 8h1.5M13.5 8H15M3.05 3.05l1.06 1.06M11.89 11.89l1.06 1.06M3.05 12.95l1.06-1.06M11.89 4.11l1.06-1.06"/></svg></button>
+    <button type="button" data-scheme="dark" aria-label="Color scheme: dark" title="Dark"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 9.9A5.6 5.6 0 0 1 6.1 3 5.6 5.6 0 1 0 13 9.9z"/></svg></button>
+  </div>
 </header>
 <p id="lost" class="banner" hidden>No answer from the device. Trying again…</p>
 <main id="main"></main>

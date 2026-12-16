@@ -171,8 +171,9 @@ class TestRequests(ServerTestCase):
     assert "default-src 'self'" in server.HEADERS["Content-Security-Policy"]
 
   def test_only_the_pages_own_files_are_served(self):
-    self.assertEqual({"index.html", "login.html", "app.js", "style.css", "logo.png"}, self.server.files)
-    for name, kind in (("app.js", "text/javascript"), ("style.css", "text/css"), ("logo.png", "image/png"), ("login.html", "text/html")):
+    self.assertEqual({"index.html", "login.html", "app.js", "theme.js", "style.css", "logo.png"}, self.server.files)
+    for name, kind in (("app.js", "text/javascript"), ("theme.js", "text/javascript"), ("style.css", "text/css"), ("logo.png", "image/png"),
+                       ("login.html", "text/html")):
       answer = self.get(f"/static/{name}")
       self.assertEqual(answer.status, 200, name)
       self.assertTrue(answer.headers["Content-Type"].startswith(kind), name)
@@ -211,6 +212,19 @@ class TestRequests(ServerTestCase):
 
   def test_hidden_parts_of_the_page_stay_hidden(self):
     assert "[hidden] { display: none !important; }" in (server.WEB / "style.css").read_text()  # whatever else styles them
+
+  def test_the_color_scheme_is_set_before_either_page_is_drawn(self):
+    for name in ("index.html", "login.html"):
+      page = (server.WEB / name).read_text()
+      head = page[:page.index("</head>")]
+      assert '<script src="/static/theme.js"></script>' in head, name  # not deferred: it runs before the body is drawn
+
+  def test_light_picked_on_the_page_is_the_systems_light(self):
+    css = (server.WEB / "style.css").read_text()
+    systems = re.findall(r':root:not\(\[data-scheme="dark"\]\) \{([^}]*)\}', css)
+    picked = re.findall(r':root\[data-scheme="light"\] \{([^}]*)\}', css)
+    self.assertEqual(len(systems), 2)  # the colors, and those for more contrast
+    self.assertEqual([block.split() for block in systems], [block.split() for block in picked])
 
   def test_an_address_that_cant_be_read_is_refused(self):
     session = self.sign_in()

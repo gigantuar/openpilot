@@ -94,6 +94,8 @@ taking the SSH keys of a GitHub account reads them from GitHub.
   level, by process, by words in the line and up to a time, newest first, further back when asked, and followed as
   it is written; the system journal, the same way; what openpilot prints on its console; crash reports and
   OwnTracks' troubleshooting log; and what the updater last did. Recorded drives aren't shown.
+- **Light or dark:** the page follows the system's setting. The switch at the top right picks one, and the browser
+  remembers it.
 
 ## Changing things
 

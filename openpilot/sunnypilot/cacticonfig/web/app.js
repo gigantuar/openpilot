@@ -9,6 +9,7 @@ const lost = document.getElementById("lost");
 const dialog = document.getElementById("detail");
 const askDialog = document.getElementById("ask");
 const notice = document.getElementById("notice");
+const scheme = document.getElementById("scheme");
 const REFRESH = 3000;  // ms between looks at the device
 const NOTICE = 6000;  // ms a message stays up
 
@@ -1004,6 +1005,21 @@ function route() {
   }
 }
 
+function showScheme() {
+  for (const button of scheme.children) button.setAttribute("aria-pressed", String(button.dataset.scheme === schemeChoice()));
+}
+
+scheme.addEventListener("click", e => {
+  const button = e.target.closest("button");
+  if (!button) return;
+  // where only the button of the choice in force is shown, a tap goes on to the next
+  const order = ["auto", "light", "dark"];
+  const alone = [...scheme.children].every(b => b === button || getComputedStyle(b).display === "none");
+  keepScheme(alone ? order[(order.indexOf(button.dataset.scheme) + 1) % order.length] : button.dataset.scheme);
+  showScheme();
+});
+
+showScheme();
 window.addEventListener("hashchange", route);
 setInterval(() => { if (!document.hidden) refresh(); }, REFRESH);
 document.addEventListener("visibilitychange", () => {

@@ -1,5 +1,5 @@
 :root {
-  color-scheme: dark light;
+  color-scheme: dark;
   --bg: #0e1512;
   --card: #16211c;
   --line: #26362e;
@@ -11,17 +11,40 @@
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 
+/* light: the system's choice unless dark was picked on the page, or picked on the page. The two blocks stay the same */
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-scheme="dark"]) {
+    color-scheme: light;
     --bg: #f3f6f4;
     --card: #ffffff;
     --line: #d5dfd9;
     --text: #16211c;
     --dim: #5d6f65;
-    --accent: #1f8a54;
+    --accent: #1c8050;
     --warn: #8a6100;
     --bad: #b3372b;
   }
+}
+
+:root[data-scheme="light"] {
+  color-scheme: light;
+  --bg: #f3f6f4;
+  --card: #ffffff;
+  --line: #d5dfd9;
+  --text: #16211c;
+  --dim: #5d6f65;
+  --accent: #1c8050;
+  --warn: #8a6100;
+  --bad: #b3372b;
+}
+
+@media (prefers-contrast: more) {
+  :root { --dim: #c3d1c8; --line: #6b7f74; }
+  :root[data-scheme="light"] { --dim: #3f4d45; --line: #6f8378; }
+}
+
+@media (prefers-contrast: more) and (prefers-color-scheme: light) {
+  :root:not([data-scheme="dark"]) { --dim: #3f4d45; --line: #6f8378; }
 }
 
 * { box-sizing: border-box; }
@@ -87,7 +110,7 @@ header {
   border-bottom: 1px solid var(--line);
 }
 
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; color: var(--accent); }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; color: var(--accent); text-decoration: none; }
 
 nav { display: flex; gap: 4px; flex: 1; }
 
@@ -113,8 +136,17 @@ nav a[aria-current] { color: var(--text); background: var(--bg); }
   margin: 0;
   padding: 8px 18px;
   background: var(--bad);
-  color: #fff;
+  color: var(--card);
 }
+
+.scheme { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.scheme button { display: flex; padding: 6px 8px; border: 0; border-radius: 0; background: none; color: var(--dim); }
+.scheme button + button { border-left: 1px solid var(--line); }
+.scheme button:hover { color: var(--text); }
+.scheme button[aria-pressed="true"] { background: var(--text); color: var(--card); }
+.scheme button:focus-visible { outline-offset: -2px; }
+.scheme svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; }
+.scheme svg .fill { fill: currentColor; stroke: none; }
 
 main { max-width: 1200px; margin: 0 auto; padding: 18px; }
 
@@ -138,7 +170,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 18px; }
 
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0; }
 dt { color: var(--dim); }
-dd { margin: 0; overflow-wrap: anywhere; }
+dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 
 .alerts:empty { display: none; }
 .alerts { margin-bottom: 14px; }
@@ -366,7 +398,11 @@ pre.value {
 @media (max-width: 700px) {
   header { flex-wrap: wrap; gap: 6px 10px; padding: 8px 12px; }
   header nav { order: 1; width: 100%; }
-  header .badge { margin-left: auto; }
+  header .brand { margin-right: auto; }
+  /* one button for the color scheme: it shows the choice in force, and a tap goes on to the next */
+  .scheme { border: 0; }
+  .scheme button:not([aria-pressed="true"]) { display: none; }
+  .scheme button[aria-pressed="true"] { background: none; color: var(--dim); }
   .lines, .lines tbody, .lines tr { display: block; }
   .lines tr { padding: 4px 0; border-bottom: 1px solid var(--line); }
   .lines td { display: inline; padding: 0 8px 0 0; border: 0; }
