@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from opendbc.car.structs import car
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigToggle, BigParamControl, BigCircleParamControl, GreyBigButton
@@ -9,6 +10,9 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.widgets.ssh_key import SshKeyFetcher
 
 
+NOTE_FRAMES = 30  # screen frames from one look at a hand-back in progress to the next
+
+
 def long_in_use() -> bool:
   """Whether openpilot is the car's cruise for this drive, in place of the car's own"""
   return ui_state.started and ui_state.received_since_started("carParams") and ui_state.sm["carParams"].openpilotLongitudinalControl
@@ -17,6 +21,10 @@ def long_in_use() -> bool:
 def drive_known() -> bool:
   """Whether it is known yet which cruise this drive has: at a start, not before the drive's car is"""
   return not ui_state.started or ui_state.received_since_started("carParams")
+
+
+def parked() -> bool:
+  return ui_state.received_since_started("carState") and ui_state.sm["carState"].gearShifter == car.CarState.GearShifter.park
 
 
 class AlphaLongConfirmPage(NavScroller):
@@ -41,6 +49,8 @@ class DeveloperLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
     self._ssh_fetcher = SshKeyFetcher(ui_state.params)
+    self._handing_back = False
+    self._note_frames = 0
 
     def github_username_callback(username: str):
       if username:
@@ -149,6 +159,14 @@ class DeveloperLayoutMici(NavScroller):
   def _update_state(self):
     super()._update_state()
     self._ssh_fetcher.update()
+    self._follow_hand_back()
+
+  def _follow_hand_back(self):
+    # a hand-back ends without a tap: with openpilot's restart, or called off
+    if self._handing_back:
+      self._note_frames += 1
+      if self._note_frames % NOTE_FRAMES == 0:
+        self._update_alpha_long_note()
 
   def show_event(self):
     super().show_event()
@@ -178,8 +196,12 @@ class DeveloperLayoutMici(NavScroller):
     for key, item in self._refresh_toggles:
       item.set_checked(ui_state.params.get_bool(key))
 
+    self._update_alpha_long_note()
+
+  def _update_alpha_long_note(self):
     waiting = long_in_use() and not ui_state.params.get_bool("AlphaLongitudinalEnabled")
-    self._alpha_long_toggle.set_value("off at the next start" if waiting else "")
+    self._handing_back = waiting and ui_state.params.get_bool("RadarHandBackRequested")
+    self._alpha_long_toggle.set_value("handing back" if self._handing_back else "off at the next start" if waiting else "")
 
   def _on_joystick_debug_mode(self, state: bool):
     ui_state.params.put_bool("JoystickDebugMode", state, block=True)
@@ -207,7 +229,9 @@ class DeveloperLayoutMici(NavScroller):
   def _on_alpha_long_enabled(self, state: bool):
     def do_toggle(_state: bool):
       ui_state.params.put_bool("AlphaLongitudinalEnabled", _state, block=True)
-      # a restart would leave the car without a cruise
+      # A restart would leave the car without a cruise. Switched off in Park, the car's radar is asked to take the
+      # cruise back first, and openpilot restarts once it has; anywhere else the switch waits for the next start
+      ui_state.params.put_bool("RadarHandBackRequested", long_in_use() and not _state and parked(), block=True)
       if drive_known() and not long_in_use():
         restart_needed_callback()
       self._update_toggles()

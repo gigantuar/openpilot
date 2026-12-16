@@ -2,8 +2,12 @@ from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.honda.values import CAR as HONDA
 
+import threading
+import time
+
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.card import Car
+from openpilot.sunnypilot.selfdrive.car.radar_hand_back import REQUEST
 
 
 class TestCardHandsOver(OpenpilotTestCase):
@@ -54,3 +58,24 @@ class TestCardHandsOver(OpenpilotTestCase):
     for _ in range(3):
       self._controls_step()
     assert self.car.learned_values.steps == 3
+
+  def test_radar_hand_back_kept_up(self):
+    car = self.car
+    assert car.radar_hand_back.CI is self.CI
+    told = []
+    self.CI.set_radar_hand_back = told.append
+    # the setting is read beside the control steps, not in them
+    car.params.put_bool(REQUEST, True, block=True)
+    stop = threading.Event()
+    thread = threading.Thread(target=car.params_thread, args=(stop,))
+    thread.start()
+    try:
+      deadline = time.monotonic() + 5
+      while not car.radar_hand_back.requested and time.monotonic() < deadline:
+        time.sleep(0.01)
+    finally:
+      stop.set()
+      thread.join()
+    assert car.radar_hand_back.requested
+    self._controls_step()
+    assert told == [True]
