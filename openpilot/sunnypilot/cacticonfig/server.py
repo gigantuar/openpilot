@@ -44,7 +44,7 @@ CONTENT_TYPES = {
 HEADERS = {  # on every answer
   "Cache-Control": "no-store",
   "Content-Security-Policy": "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-  "Referrer-Policy": "no-referrer",
+  "Referrer-Policy": "same-origin",  # with no-referrer a browser sends the sign-in form with "Origin: null"
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "DENY",
 }
