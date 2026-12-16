@@ -9,6 +9,11 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.widgets.ssh_key import SshKeyFetcher
 
 
+def long_in_use() -> bool:
+  """Whether openpilot is the car's cruise for this drive, in place of the car's own"""
+  return ui_state.started and ui_state.received_since_started("carParams") and ui_state.sm["carParams"].openpilotLongitudinalControl
+
+
 class AlphaLongConfirmPage(NavScroller):
   def __init__(self, on_confirm: Callable[[], None]):
     super().__init__()
@@ -167,6 +172,9 @@ class DeveloperLayoutMici(NavScroller):
     for key, item in self._refresh_toggles:
       item.set_checked(ui_state.params.get_bool(key))
 
+    waiting = long_in_use() and not ui_state.params.get_bool("AlphaLongitudinalEnabled")
+    self._alpha_long_toggle.set_value("off at the next start" if waiting else "")
+
   def _on_joystick_debug_mode(self, state: bool):
     ui_state.params.put_bool("JoystickDebugMode", state, block=True)
     ui_state.params.put_bool("LongitudinalManeuverMode", False, block=True)
@@ -193,7 +201,9 @@ class DeveloperLayoutMici(NavScroller):
   def _on_alpha_long_enabled(self, state: bool):
     def do_toggle(_state: bool):
       ui_state.params.put_bool("AlphaLongitudinalEnabled", _state, block=True)
-      restart_needed_callback()
+      # a restart would leave the car without a cruise
+      if not long_in_use():
+        restart_needed_callback()
       self._update_toggles()
 
     if state:
