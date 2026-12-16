@@ -15,6 +15,8 @@ from openpilot.selfdrive.ui.mici.layouts.settings import developer
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 SWITCH = "AlphaLongitudinalEnabled"
+HAND_BACK = "RadarHandBackRequested"
+GearShifter = car.CarState.GearShifter
 
 
 class Settings:
@@ -32,13 +34,15 @@ class TestAlphaLongSwitch(unittest.TestCase):
   """While openpilot is the car's cruise, the switch is saved for the next start: restarting openpilot then would
   leave the car without a cruise."""
 
-  def drive(self, started: bool, long: bool, enabled: bool, this_drives_car: bool = True):
+  def drive(self, started: bool, long: bool, enabled: bool, this_drives_car: bool = True, gear=GearShifter.drive, gear_heard: bool = True):
     self.settings = Settings(**{SWITCH: enabled})
-    self.screen = mock.MagicMock(_refresh_toggles=())
+    self.screen = mock.MagicMock(_refresh_toggles=(), _handing_back=False, _note_frames=0)
     self.screen._update_toggles = lambda: developer.DeveloperLayoutMici._update_toggles(self.screen)
+    self.screen._update_alpha_long_note = lambda: developer.DeveloperLayoutMici._update_alpha_long_note(self.screen)
     for name, value in (("started", started), ("params", self.settings), ("CP", None), ("update_params", mock.Mock()),
-                        ("received_since_started", mock.Mock(return_value=this_drives_car)),
-                        ("sm", {"carParams": SimpleNamespace(openpilotLongitudinalControl=long)})):
+                        ("received_since_started", mock.Mock(side_effect=lambda service: this_drives_car and (gear_heard or service != "carState"))),
+                        ("sm", {"carParams": SimpleNamespace(openpilotLongitudinalControl=long),
+                                "carState": SimpleNamespace(gearShifter=gear)})):
       patch = mock.patch.object(ui_state, name, value)
       patch.start()
       self.addCleanup(patch.stop)
@@ -62,6 +66,74 @@ class TestAlphaLongSwitch(unittest.TestCase):
     self.assertFalse(self.settings.get_bool(SWITCH))
     self.restart_needed_callback.assert_not_called()
     self.assertEqual(self.note(), "off at the next start")
+    self.assertFalse(self.settings.get_bool(HAND_BACK))
+
+  def test_off_in_park_while_openpilot_is_the_cruise_asks_for_the_hand_back(self):
+    self.drive(started=True, long=True, enabled=True, gear=GearShifter.park)
+    self.tap(False)
+    self.assertFalse(self.settings.get_bool(SWITCH))
+    self.assertTrue(self.settings.get_bool(HAND_BACK))
+    # openpilot is restarted by the hand-back, once the radar is back, and not by the tap
+    self.restart_needed_callback.assert_not_called()
+    self.assertEqual(self.note(), "handing back")
+
+    # back on before the radar is back: the request is withdrawn
+    self.tap(True)
+    self.assertTrue(self.settings.get_bool(SWITCH))
+    self.assertFalse(self.settings.get_bool(HAND_BACK))
+    self.restart_needed_callback.assert_not_called()
+    self.assertEqual(self.note(), "")
+
+  def test_hand_back_only_from_park(self):
+    for gear in (GearShifter.drive, GearShifter.reverse, GearShifter.neutral, GearShifter.unknown):
+      self.drive(started=True, long=True, enabled=True, gear=gear)
+      self.tap(False)
+      self.assertFalse(self.settings.get_bool(HAND_BACK))
+      self.assertEqual(self.note(), "off at the next start")
+
+  def test_no_hand_back_on_the_last_drives_gear(self):
+    self.drive(started=True, long=True, enabled=True, gear=GearShifter.park, gear_heard=False)
+    self.tap(False)
+    self.assertFalse(self.settings.get_bool(HAND_BACK))
+    self.assertEqual(self.note(), "off at the next start")
+
+  def test_note_with_the_switch_turned_on_from_elsewhere(self):
+    self.drive(started=True, long=True, enabled=True, gear=GearShifter.park)
+    self.tap(False)
+    self.settings.put_bool(SWITCH, True)
+    self.screen._update_alpha_long_note()
+    self.assertEqual(self.note(), "")
+    self.assertFalse(self.screen._handing_back)
+
+  def test_no_hand_back_where_the_switch_restarts(self):
+    # with the car's own cruise, with openpilot not started, and before this drive's car is known
+    for started, long, this_drives_car in ((True, False, True), (False, True, True), (True, True, False)):
+      for state in (True, False):
+        self.drive(started=started, long=long, enabled=not state, this_drives_car=this_drives_car, gear=GearShifter.park)
+        self.tap(state)
+        self.assertFalse(self.settings.get_bool(HAND_BACK))
+        self.assertEqual(self.note(), "")
+
+  def test_note_follows_a_hand_back_that_ends_without_a_tap(self):
+    self.drive(started=True, long=True, enabled=True, gear=GearShifter.park)
+    self.tap(False)
+    self.assertTrue(self.screen._handing_back)
+
+    def follow():
+      developer.DeveloperLayoutMici._follow_hand_back(self.screen)
+
+    # called off by the car process: the switch waits for the next start after all
+    self.settings.put_bool(HAND_BACK, False)
+    for _ in range(developer.NOTE_FRAMES - 1):
+      follow()
+    self.assertEqual(self.note(), "handing back")
+    follow()
+    self.assertEqual(self.note(), "off at the next start")
+    self.assertFalse(self.screen._handing_back)
+    # and nothing more is read from then on
+    self.settings.get_bool = mock.Mock(side_effect=AssertionError)
+    for _ in range(3 * developer.NOTE_FRAMES):
+      follow()
 
   def test_back_on_in_the_same_drive_changes_nothing(self):
     self.drive(started=True, long=True, enabled=False)
