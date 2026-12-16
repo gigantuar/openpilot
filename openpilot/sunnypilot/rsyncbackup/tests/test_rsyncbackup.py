@@ -67,23 +67,39 @@ class TestBackup(BackupTest):
     recording = self.segment(1, locked=True)
     self.tick(1)
     self.assertEqual(self.sent(), {"0"})
-    self.assertEqual(self.backup.status, "copying, 2 left: segments of the arrival")  # including the one copying
+    self.assertEqual(self.backup.status, "syncing, 2 left: segments of the arrival")  # including the one in hand
     self.tick(2)
     self.assertEqual((self.backup.phase, self.backup.remaining), ("finishing", 1))
     self.assertEqual(self.backup.status, "finishing: waiting for the last segment to close")
+    self.assertFalse(self.backup.caught_up)
     (recording / "fcamera.hevc.lock").unlink()
     later = self.segment(2, locked=True)
     self.tick(7)
     self.assertEqual(self.sent(), {"1"})
-    self.assertEqual(self.backup.status, "copying, 1 left: segments of the arrival")
+    self.assertEqual(self.backup.status, "syncing, 1 left: segments of the arrival")
     self.tick(8)
     self.assertEqual(self.completed_at(), 8)
     self.assertEqual(self.backup.status, "up to date")
+    self.assertTrue(self.backup.caught_up)
     (later / "fcamera.hevc.lock").unlink()
     self.tick(40)
     self.assertEqual(self.sent(), {"2"})
+    self.assertEqual((self.backup.phase, self.backup.status, self.backup.caught_up), ("copying", "syncing", False))
     self.tick(41)
     self.assertEqual(self.completed_at(), 8)  # announced once per arrival
+    self.assertTrue(self.backup.caught_up)
+
+  def test_caught_up_with_nothing_on_the_device(self):
+    self.tick(1)
+    self.assertEqual((self.backup.status, self.backup.caught_up), ("up to date", True))
+
+  def test_not_caught_up_while_the_server_has_not_taken_everything(self):
+    self.segment(0)
+    self.worker.poll.return_value = 23
+    self.tick(1)
+    self.tick(2)
+    self.assertEqual(self.backup.status, "paused, 1 not taken by the server")
+    self.assertFalse(self.backup.caught_up)
 
   def test_failed_transfer_retries_and_never_completes_early(self):
     self.segment(1)
@@ -302,12 +318,14 @@ class TestMove(BackupTest):
     # the arrival is backed up with the copy; the server then reads back what is to leave the device
     self.assertEqual(self.completed_at(), 2)
     self.assertEqual(self.runs[1:], [(["1.0", "1.1", "2.0", "2.1"], True)])
-    self.assertEqual((self.backup.phase, self.backup.status), ("idle", "checking copies: 4 segments, before they are removed from the device"))
+    self.assertEqual((self.backup.phase, self.backup.status), ("idle", "checking copies, 4 left: before they are removed from the device"))
+    self.assertFalse(self.backup.caught_up)  # not before the removal
     self.assertEqual(len(self.on_device()), 7)
     self.tick(3)
     # the newest drive stays, and so do the boot logs
     self.assertEqual(self.on_device(), ["3.0", "3.1", "boot"])
     self.assertEqual((self.backup.phase, self.backup.status), ("idle", "up to date"))
+    self.assertTrue(self.backup.caught_up)
     for now in (40, 41, 80):
       self.tick(now)
     self.assertEqual(len(self.runs), 2)
@@ -436,11 +454,31 @@ class TestMove(BackupTest):
     self.assertEqual(self.runs[1:], [(["1.0", "1.1"], True), (["3.0", "3.1"], False), (["1.0", "1.1", "2.0", "2.1"], True)])
     self.assertEqual(self.on_device(), ["3.0", "3.1"])
 
+  def test_a_second_pass_that_cannot_start_proves_nothing(self):
+    changed = self.drive(1)[0]
+    self.drive(2)
+    self.tick(1)
+    self.start.side_effect, start = OSError, self.start.side_effect
+    self.tick(2)
+    self.assertEqual(self.backup.status, "paused, rsync or file error: couldn't start rsync or read a file")
+    self.start.side_effect = start
+    (changed / "qlog.zst").write_bytes(b"more")
+    self.tick(2 + rsyncbackupd.RETRY_INTERVAL)
+    self.assertEqual(self.runs[1:], [(["1.0"], False)])  # a copy, and counted as no more than that
+    self.tick(3 + rsyncbackupd.RETRY_INTERVAL)
+    self.assertEqual(self.runs[2:], [(["1.0", "1.1"], True)])
+    self.assertEqual(len(self.on_device()), 4)
+    self.tick(4 + rsyncbackupd.RETRY_INTERVAL)
+    self.assertEqual(self.on_device(), ["2.0", "2.1"])
+
   def test_more_than_one_run_can_carry(self):
     self.drive(1, segments=BATCH_GROUPS + 3)
     self.drive(2, segments=1)
+    checking = []
     for now in range(1, 7):
       self.tick(now)
+      checking.append(self.backup.status.partition(":")[0])
+    self.assertEqual(checking[2:], ["checking copies, 35 left", "checking copies, 3 left", "up to date", "up to date"])
     self.assertEqual([(len(names), verify) for names, verify in self.runs], [(32, False), (4, False), (32, True), (3, True)])
     self.assertEqual(self.on_device(), ["2.0"])
     self.assertEqual(self.backup.status, "up to date")
@@ -748,11 +786,13 @@ class TestTransfer(unittest.TestCase):
 
 class OnePass:
   """Stands in for the process's stop event: lets the loop run once."""
+  count = 1
+
   def __init__(self):
     self.passes = 0
 
   def is_set(self):
-    return self.passes > 0
+    return self.passes >= self.count
 
   def wait(self, timeout):
     self.passes += 1
@@ -762,7 +802,7 @@ class OnePass:
 
 
 class TestProcess(OpenpilotTestCase):
-  def run_once(self, config_dir: Path, wifi: dict) -> tuple[list[str], Any]:
+  def run_once(self, config_dir: Path, wifi: dict, passes: int = 1) -> tuple[list[str], Any]:
     """The statuses saved as a param, and the last message published."""
     statuses, sent = [], []
     real_put = Params.put
@@ -773,7 +813,7 @@ class TestProcess(OpenpilotTestCase):
     pm = Mock()
     pm.send.side_effect = lambda service, msg: sent.append(msg.as_reader())
     with patch.object(rsyncbackupd, "CONFIG_DIR", config_dir), \
-         patch.object(rsyncbackupd.threading, "Event", OnePass), \
+         patch.object(rsyncbackupd.threading, "Event", type("Passes", (OnePass,), {"count": passes})), \
          patch.object(rsyncbackupd.signal, "signal"), patch.object(rsyncbackupd.os, "nice"), \
          patch("openpilot.common.hardware.comma.hardware.wpa_supplicant_cmd", return_value=wifi), \
          patch("openpilot.cereal.messaging.PubMaster", return_value=pm), \
@@ -822,6 +862,31 @@ class TestProcess(OpenpilotTestCase):
           self.run_once(folder, {"wpa_state": "COMPLETED", "ssid": "MyNetwork"})
         self.assertEqual(tick.call_args.args[1].exclude, expected)
       (folder / COPY_ALL_NAME).unlink()
+
+  def test_copy_all_is_removed_once_everything_is_copied(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      folder = Path(tmp) / "rsyncbackup"
+      folder.mkdir()
+      (folder / "id").touch()
+      (folder / "hosts").touch()
+      (folder / "config.toml").write_text('wifi_network="MyNetwork"\ndestination="user@server:/backups"\nexclude=["*.hevc"]\n' +
+                                          f'identity_file="{folder / "id"}"\nknown_hosts="{folder / "hosts"}"\n')
+      flag = folder / COPY_ALL_NAME
+      seen = []  # at each pass: what was left out, and whether the file was there
+
+      def tick(backup, cfg, on_network, now):
+        seen.append((cfg.exclude, flag.exists()))
+        # up to date with the files left out; a copy of everything takes this backup two looks
+        backup.looks = getattr(backup, "looks", 0) + 1
+        backup.caught_up = bool(cfg.exclude) or backup.looks > 1
+        if len(seen) == 1:
+          flag.touch()  # turned on while the status says "up to date"
+
+      with patch.object(Backup, "tick", tick), patch.object(rsyncbackupd, "CONFIG_INTERVAL", 0):
+        self.run_once(folder, {"wpa_state": "COMPLETED", "ssid": "MyNetwork"}, passes=4)
+      # the copy gets its pass first; once it is done the file goes, and the setting applies again
+      self.assertEqual(seen, [(("*.hevc",), False), ((), True), ((), True), (("*.hevc",), False)])
+      self.assertFalse(flag.exists())
 
   def test_status_is_kept_out_of_drive_logs(self):
     keys = Path(inspect.getfile(Params)).with_name("params_keys.h").read_text()

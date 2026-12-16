@@ -58,7 +58,7 @@ port = {DEFAULTS['port']}                                             # optional
 # A pattern matches the boot and crash logs too: "*.zst" would leave those out as well.
 # Logs only:  exclude = ["*.hevc", "qcamera.ts"]
 # To copy everything once, excluded files included, while the device is on the network: create the file
-# copy_all next to this one, and remove it afterwards. It is also removed whenever the backup starts.
+# copy_all next to this one. The backup removes it once everything is copied, and whenever it starts.
 exclude = []
 
 # optional: move finished drives to the server. A drive's files are removed from the device once they are on the server.

@@ -50,7 +50,10 @@ command="rrsync -wo -no-del /backups/comma",restrict ssh-ed25519 AAAA... comma
 `rrsync` comes with rsync 3.2.4 and later (on some systems as `/usr/share/rsync/scripts/rrsync`).
 `-wo` allows writing only and `-no-del` refuses rsync's delete options. With it, `destination` names a
 folder relative to that one, for example `user@server.local:/`. The key can still overwrite a file it
-sends again, so keep snapshots of the backup folder on the server if that matters to you.
+sends again, so keep snapshots of the backup folder on the server if that matters to you. Don't add
+rrsync's `-no-overwrite` to prevent that: the server then skips every file it already has without
+comparing it, so a file that differs is never put right, and with the move on a segment could leave
+the device although the server's copy of it was never checked.
 
 ## Leaving files out
 
@@ -76,8 +79,9 @@ A pattern applies to the boot and crash logs too: `*.zst` would leave those out 
 left out is treated as if it weren't there, so the arrival is backed up once everything else is.
 
 To copy everything once, excluded files included (at home, with the device plugged in, for example),
-create `/data/rsyncbackup/copy_all` over SSH and remove it once the status says "up to date". The backup
-removes it itself whenever it starts, so it can't outlive a reboot.
+create `/data/rsyncbackup/copy_all` over SSH. The backup removes the file itself once the status says
+"up to date", and the `exclude` setting applies again. It also removes it whenever it starts, so it
+can't outlive a reboot. To stop a copy-all early, remove the file.
 
 ## Moving drives to the server
 
@@ -118,8 +122,10 @@ move_keep_drives = 10   # the default
   every running program: rsync and ssh are given the name `backup`, and `/data/rsyncbackup/ssh_config`,
   written from `config.toml` before each copy, says where it leads. The folder on the server is still
   on them.
-- Recording carries on during a copy. rsync runs at low CPU and disk priority, and copies only finished
-  segments: a segment still recording is copied once it closes.
+- Recording carries on during a copy. rsync runs at low CPU and disk priority, and copies finished
+  segments: a segment still recording is copied once it closes. The exception is an uploader that
+  starts during a drive, which clears the marks that say a segment is recording: that segment is then
+  copied while it grows, and once more when it is complete.
 - **Arrival:** everything on the device when it reached the network, including the segment recording
   at that moment, is copied first. Once all of it is on the server, the onroad view briefly shows
   "Drive backed up through arrival" (below 10 mph and with no driving alert, like the OwnTracks
@@ -140,10 +146,11 @@ other settings, which are copied into every drive's logs:
 
 - "not configured: edit …" or "config error: …" with what to fix
 - "waiting for Wi-Fi: MyNetwork"
-- "copying, N left": segments of the arrival still to copy
+- "syncing, N left": segments of the arrival still to offer to the server, which takes what it doesn't
+  have yet. The count falls quickly while the server already has them
 - "finishing": waiting for the segment that was recording on arrival to close
-- "checking copies: N segments, …": with move on, the second pass before those segments are removed
-  from the device
+- "checking copies, N left": with move on, the second pass over the segments about to be removed from
+  the device
 - "up to date"
 - "paused, …" with the reason: Wi-Fi lost, an rsync error (its exit code, listed in `man rsync`, then
   the message that says why, for example a refused host key or an option the server won't allow),
