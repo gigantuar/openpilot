@@ -11,7 +11,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -19,13 +21,13 @@ from unittest.mock import Mock, patch
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.rsyncbackup import archive, rsyncbackupd
-from openpilot.sunnypilot.rsyncbackup.archive import COPY_ALL_NAME, DEFAULT_CONFIG, Config, NotConfigured, ensure_files, load_config, snapshot, \
-                                                  start_transfer, transfer_command
+from openpilot.sunnypilot.rsyncbackup.archive import BATCH_GROUPS, COPY_ALL_NAME, DEFAULT_CONFIG, Config, NotConfigured, Snapshot, ensure_files, load_config, \
+                                                  movable, snapshot, start_transfer, transfer_command
 from openpilot.sunnypilot.rsyncbackup.notice import BackupNotice
 from openpilot.sunnypilot.rsyncbackup.rsyncbackupd import Backup
 
 
-class TestBackup(unittest.TestCase):
+class BackupTest(unittest.TestCase):
   def setUp(self):
     directory = tempfile.TemporaryDirectory()
     self.addCleanup(directory.cleanup)
@@ -58,6 +60,8 @@ class TestBackup(unittest.TestCase):
   def tick(self, now, on_network=True):
     self.backup.tick(self.cfg, on_network, now)
 
+
+class TestBackup(BackupTest):
   def test_arrival_then_later_segments(self):
     self.segment(0)
     recording = self.segment(1, locked=True)
@@ -102,7 +106,7 @@ class TestBackup(unittest.TestCase):
     refused = {"1"}  # the server can't write a file of segment 1
     runs = []
 
-    def start(cfg, root, batch, directory):
+    def start(cfg, root, batch, directory, verify=False):
       numbers = {name.rpartition("--")[2] for name in batch}
       runs.append(numbers)
       worker = Mock()
@@ -232,6 +236,255 @@ class TestBackup(unittest.TestCase):
     self.assertEqual(self.files_sent(), {recording.name, f"{recording.name}/rlog.zst"})
 
 
+class TestMove(BackupTest):
+  """Finished drives leave the device once their copy on the server is proven"""
+
+  def setUp(self):
+    super().setUp()
+    self.cfg = replace(self.cfg, move=True, move_keep_drives=0)
+    self.runs: list[tuple[list[str], bool]] = []  # the segments of each rsync run, as drive.segment, and whether it verified
+    self.codes: dict[bool, int] = {}              # rsync's exit code for a verifying run and for a copy
+
+    def start(cfg, root, batch, directory, verify=False):
+      self.runs.append((sorted(self.short(name) for name in batch), verify))
+      worker = Mock()
+      worker.poll.return_value = self.codes.get(verify, 0)
+      worker.error.return_value = ""
+      return worker
+    self.start.side_effect = start
+
+  @staticmethod
+  def short(name: str) -> str:
+    drive, _, number = name.rpartition("--")
+    return f"{int(drive[:8])}.{number}" if number.isdigit() else name
+
+  def drive(self, drive, segments=2, locked=False):
+    paths = []
+    for number in range(segments):
+      paths.append(self.root / f"{drive:08d}--0123456789--{number}")
+      paths[-1].mkdir()
+      (paths[-1] / "rlog.zst").write_bytes(b"log")
+    if locked:
+      (paths[-1] / "rlog.zst.lock").touch()
+    return paths
+
+  def on_device(self) -> list[str]:
+    return sorted(self.short(path.name) for path in self.root.iterdir())
+
+  def test_segments_that_may_leave(self):
+    names = ["boot", "crash", "00000002--aa--0", "00000002--aa--1", "00000003--bb--0", "0000000a--cc--0", "notes--x", "--7"]
+    now: Snapshot = dict.fromkeys(names, ())
+    self.assertEqual(movable(now, 0), ["00000002--aa--0", "00000002--aa--1", "00000003--bb--0"])
+    self.assertEqual(movable(now, 1), ["00000002--aa--0", "00000002--aa--1"])
+    self.assertEqual(movable(now, 2), [])
+    self.assertEqual(movable(now, 10), [])
+    self.assertEqual(movable({**now, "00000002--aa--1": None}, 0), ["00000003--bb--0"])  # a drive being recorded stays whole
+    self.assertEqual(movable({"boot": (), "crash": ()}, 0), [])
+
+  def test_off_unless_turned_on(self):
+    self.cfg = replace(self.cfg, move=False)
+    for drive in (1, 2, 3):
+      self.drive(drive)
+    for now in (1, 2, 40, 41):
+      self.tick(now)
+    self.assertEqual(self.runs, [(["1.0", "1.1", "2.0", "2.1", "3.0", "3.1"], False)])
+    self.assertEqual(self.on_device(), ["1.0", "1.1", "2.0", "2.1", "3.0", "3.1"])
+    self.assertFalse(Config("MyNetwork", "user@server:/backups", "/keys/id", "/keys/hosts", 22).move)
+
+  def test_copied_then_verified_then_removed(self):
+    (self.root / "boot").mkdir()
+    (self.root / "boot" / "log.zst").write_bytes(b"x")
+    for drive in (1, 2, 3):
+      self.drive(drive)
+    self.tick(1)
+    self.assertEqual(self.runs, [(["1.0", "1.1", "2.0", "2.1", "3.0", "3.1", "boot"], False)])
+    self.tick(2)
+    # the arrival is backed up with the copy; the server then reads back what is to leave the device
+    self.assertEqual(self.completed_at(), 2)
+    self.assertEqual(self.runs[1:], [(["1.0", "1.1", "2.0", "2.1"], True)])
+    self.assertEqual((self.backup.phase, self.backup.status), ("idle", "checking copies: 4 segments, before they are removed from the device"))
+    self.assertEqual(len(self.on_device()), 7)
+    self.tick(3)
+    # the newest drive stays, and so do the boot logs
+    self.assertEqual(self.on_device(), ["3.0", "3.1", "boot"])
+    self.assertEqual((self.backup.phase, self.backup.status), ("idle", "up to date"))
+    for now in (40, 41, 80):
+      self.tick(now)
+    self.assertEqual(len(self.runs), 2)
+    self.assertEqual(self.backup.status, "up to date")
+
+  def test_drives_kept_before_the_newest(self):
+    for keep, staying in ((1, ["3.0", "3.1", "4.0", "4.1"]), (2, ["2.0", "2.1", "3.0", "3.1", "4.0", "4.1"]), (10, None)):
+      for path in self.root.iterdir():
+        shutil.rmtree(path)
+      self.backup = Backup(self.root)
+      self.cfg = replace(self.cfg, move_keep_drives=keep)
+      for drive in (1, 2, 3, 4):
+        self.drive(drive)
+      for now in (1, 2, 3):
+        self.tick(now)
+      self.assertEqual(self.on_device(), staying or ["1.0", "1.1", "2.0", "2.1", "3.0", "3.1", "4.0", "4.1"], keep)
+    self.assertEqual(Config("MyNetwork", "user@server:/backups", "/keys/id", "/keys/hosts", 22).move_keep_drives, 10)
+
+  def test_a_drive_being_recorded_stays_whole(self):
+    self.drive(1, locked=True)  # as left by a recording that is still going on
+    self.drive(2)
+    recording = self.drive(3, segments=3, locked=True)
+    for now in (1, 2, 3):
+      self.tick(now)
+    self.assertEqual(self.runs, [(["1.0", "2.0", "2.1", "3.0", "3.1"], False), (["2.0", "2.1"], True)])
+    self.assertEqual(self.on_device(), ["1.0", "1.1", "3.0", "3.1", "3.2"])
+    self.assertEqual(self.backup.status, "finishing: waiting for the last segment to close")
+    # once it has ended it is the newest drive, and stays
+    (recording[-1] / "rlog.zst.lock").unlink()
+    for now in (8, 9, 10):
+      self.tick(now)
+    self.assertEqual(self.on_device(), ["1.0", "1.1", "3.0", "3.1", "3.2"])
+
+  def test_without_the_second_pass(self):
+    self.cfg = replace(self.cfg, move_verify=False)
+    for drive in (1, 2):
+      self.drive(drive)
+    self.tick(1)
+    self.assertEqual(len(self.on_device()), 4)
+    self.tick(2)
+    self.assertEqual(self.runs, [(["1.0", "1.1", "2.0", "2.1"], False)])
+    self.assertEqual(self.on_device(), ["2.0", "2.1"])
+    self.assertEqual(self.backup.status, "up to date")
+    self.assertTrue(Config("MyNetwork", "user@server:/backups", "/keys/id", "/keys/hosts", 22).move_verify)
+
+  def test_nothing_removed_before_it_is_copied(self):
+    self.cfg = replace(self.cfg, move_verify=False)
+    for drive in (1, 2):
+      self.drive(drive)
+    self.codes[False] = 255
+    for now in (1, 2, 17, 18):
+      self.tick(now)
+    self.assertEqual(len(self.on_device()), 4)
+    self.assertEqual(self.backup.status, "paused, rsync error 255")
+
+  def test_a_copy_the_server_cannot_confirm_stays_on_the_device(self):
+    for drive in (1, 2):
+      self.drive(drive)
+    self.codes[True] = 23
+    for now in (1, 2, 3, 8, 13):
+      self.tick(now)
+    self.assertEqual(len(self.on_device()), 4)
+    self.assertEqual(self.runs[1:], [(["1.0", "1.1"], True)])  # not tried over and over
+    self.assertEqual(self.backup.status, "paused, 2 not taken by the server")
+    self.codes[True] = 0
+    self.tick(4 + rsyncbackupd.SET_ASIDE_RETRY)
+    self.assertEqual(self.runs[2:], [(["1.0", "1.1"], True)])
+    self.tick(5 + rsyncbackupd.SET_ASIDE_RETRY)
+    self.assertEqual(self.on_device(), ["2.0", "2.1"])
+
+  def test_a_second_pass_that_fails_removes_nothing(self):
+    for drive in (1, 2):
+      self.drive(drive)
+    self.codes[True] = 12
+    for now in (1, 2, 3):
+      self.tick(now)
+    self.assertEqual(len(self.on_device()), 4)
+    self.assertEqual(self.backup.status, "paused, rsync error 12")
+    self.codes[True] = 0
+    for now in (20, 21, 22):
+      self.tick(now)
+    self.assertEqual(self.on_device(), ["2.0", "2.1"])
+
+  def test_a_segment_that_changed_since_it_was_verified_is_copied_again_first(self):
+    changed = self.drive(1)[0]
+    self.drive(2)
+    self.tick(1)
+    self.tick(2)
+    (changed / "qlog.zst").write_bytes(b"more")
+    self.tick(3)
+    self.assertEqual(self.runs[2:], [(["1.0"], False)])
+    self.tick(4)
+    self.assertEqual(self.on_device(), ["1.0", "2.0", "2.1"])  # the other one was verified as it still is
+    self.assertEqual(self.runs[3:], [(["1.0"], True)])
+    self.tick(5)
+    self.assertEqual(self.on_device(), ["2.0", "2.1"])
+
+  def test_only_while_nothing_is_left_out(self):
+    self.cfg = replace(self.cfg, exclude=("*.hevc",))
+    for path in self.drive(1) + self.drive(2):
+      (path / "fcamera.hevc").write_bytes(b"video")
+    for now in (1, 2, 40):
+      self.tick(now)
+    self.assertEqual(len(self.runs), 1)
+    self.assertEqual(len(self.on_device()), 4)
+    # a copy-all: the backup runs with nothing left out, and then the move acts too
+    self.backup = Backup(self.root)
+    self.cfg = replace(self.cfg, exclude=())
+    for now in (1, 2, 3):
+      self.tick(now)
+    self.assertEqual(self.on_device(), ["2.0", "2.1"])
+
+  def test_leaving_the_network_during_the_second_pass(self):
+    for drive in (1, 2):
+      self.drive(drive)
+    self.tick(1)
+    self.tick(2)
+    self.codes[True] = 255  # what the stopped run would say, were it asked
+    with patch("openpilot.sunnypilot.rsyncbackup.rsyncbackupd.stop_transfer"):
+      self.tick(3, on_network=False)
+    self.assertEqual(len(self.on_device()), 4)
+    self.codes[True] = 0
+    self.drive(3)  # recorded meanwhile: copied first, as a copy
+    for now in (8, 9, 10):
+      self.tick(now)
+    self.assertEqual(self.runs[1:], [(["1.0", "1.1"], True), (["3.0", "3.1"], False), (["1.0", "1.1", "2.0", "2.1"], True)])
+    self.assertEqual(self.on_device(), ["3.0", "3.1"])
+
+  def test_more_than_one_run_can_carry(self):
+    self.drive(1, segments=BATCH_GROUPS + 3)
+    self.drive(2, segments=1)
+    for now in range(1, 7):
+      self.tick(now)
+    self.assertEqual([(len(names), verify) for names, verify in self.runs], [(32, False), (4, False), (32, True), (3, True)])
+    self.assertEqual(self.on_device(), ["2.0"])
+    self.assertEqual(self.backup.status, "up to date")
+
+  @unittest.skipUnless(shutil.which("rsync"), "requires rsync")
+  def test_with_real_rsync(self):
+    """The whole of it against rsync itself: a copy on the server that differs is put right before the device lets go"""
+    self.start.side_effect = None
+    dst = self.base / "backup"
+    dst.mkdir()
+    ssh = self.base / "ssh"
+    ssh.write_text('#!/bin/sh\nwhile [ "$1" != rsync ]; do shift || exit 1; done\nexec sh -c "$*"\n')
+    ssh.chmod(0o700)
+    self.cfg = replace(self.cfg, destination=f"server:{dst}/")
+    old = self.drive(1)
+    self.drive(2)
+    (self.root / "boot").mkdir()
+    (self.root / "boot" / "log.zst").write_bytes(b"x")
+    (old[0] / "fcamera.hevc").write_bytes(b"video as recorded")
+    wrong = dst / old[0].name / "fcamera.hevc"
+
+    def start(cfg, root, batch, directory, verify=False):
+      if verify:
+        # a file the copy has not put right: the same size and time, other contents
+        times = wrong.stat()
+        wrong.write_bytes(b"video as it isn't")
+        os.utime(wrong, ns=(times.st_atime_ns, times.st_mtime_ns))
+      return start_transfer(cfg, root, batch, self.base, verify)
+
+    now = 0.
+    with patch.dict(os.environ, PATH=f"{self.base}:{os.environ['PATH']}"), \
+         patch("openpilot.sunnypilot.rsyncbackup.rsyncbackupd.start_transfer", side_effect=start):
+      deadline = time.monotonic() + 20
+      while self.backup.status != "up to date" and time.monotonic() < deadline:
+        now += 1
+        self.tick(now)
+        time.sleep(0.02)
+    self.assertEqual(self.backup.status, "up to date")
+    self.assertEqual(self.on_device(), ["2.0", "2.1", "boot"])
+    self.assertEqual(wrong.read_bytes(), b"video as recorded")
+    self.assertEqual(sorted(self.short(path.name) for path in dst.iterdir()), ["1.0", "1.1", "2.0", "2.1", "boot"])
+    self.assertEqual((dst / old[1].name / "rlog.zst").read_bytes(), b"log")
+
+
 class TestConfig(unittest.TestCase):
   def setUp(self):
     directory = tempfile.TemporaryDirectory()
@@ -271,6 +524,7 @@ class TestConfig(unittest.TestCase):
     with patch.dict(archive.DEFAULTS, identity_file=str(self.folder / "id"), known_hosts=str(self.folder / "hosts")):
       cfg = load_config(self.folder)
     self.assertEqual((cfg.port, cfg.identity_file), (22, str(self.folder / "id")))
+    self.assertEqual((cfg.move, cfg.move_verify, cfg.move_keep_drives), (False, True, 10))
 
   def test_mistakes(self):
     key, hosts = self.write_keys()
@@ -318,11 +572,21 @@ class TestConfig(unittest.TestCase):
       self.path.write_text(base + setting + "\n")
       with self.assertRaisesRegex(ValueError, "^exclude: ", msg=setting):
         load_config(self.folder)
+    self.path.write_text(base + "move = true\nmove_verify = false\nmove_keep_drives = 0\n")
+    cfg = load_config(self.folder)
+    self.assertEqual((cfg.move, cfg.move_verify, cfg.move_keep_drives), (True, False, 0))
+    for setting, message in (('move = "yes"', "^move and move_verify: "), ("move = 1", "^move and move_verify: "),
+                             ("move_verify = 0", "^move and move_verify: "), ("move_keep_drives = -1", "^move_keep_drives: "),
+                             ("move_keep_drives = 1.5", "^move_keep_drives: "), ("move_keep_drives = true", "^move_keep_drives: ")):
+      self.path.write_text(base + setting + "\n")
+      with self.assertRaisesRegex(ValueError, message, msg=setting):
+        load_config(self.folder)
     # the template's settings, filled in, are valid as they are, and its example is too
     text = DEFAULT_CONFIG.replace('wifi_network = ""', 'wifi_network = "MyNetwork"').replace(archive.PLACEHOLDER_DESTINATION, "user@server:/backups") \
                          .replace(str(archive.DEFAULTS["identity_file"]), str(key)).replace(str(archive.DEFAULTS["known_hosts"]), str(hosts))
     self.path.write_text(text)
     self.assertEqual(load_config(self.folder).exclude, ())
+    self.assertFalse(load_config(self.folder).move)  # the template moves nothing
     example = re.search(r"^# Logs only: +(exclude = .*)$", DEFAULT_CONFIG, re.M)
     assert example is not None
     self.path.write_text(text.replace("\nexclude = []", "\n" + example.group(1)))
@@ -341,6 +605,12 @@ class TestTransfer(unittest.TestCase):
     self.assertNotRegex(" ".join(cmd), "backupuser|example")
     with patch.object(archive.shutil, "which", return_value=None):
       self.assertEqual(transfer_command(cfg, Path("/r"), Path("/c"))[0], "rsync")
+      # only with move on is the server asked to have each file on disk, and only a verifying pass compares contents
+      self.assertEqual(set(cmd) & {"--fsync", "--checksum"}, set())
+      moving = replace(cfg, move=True)
+      self.assertEqual(set(transfer_command(moving, Path("/r"), Path("/c"))) & {"--fsync", "--checksum"}, {"--fsync"})
+      self.assertEqual(set(transfer_command(moving, Path("/r"), Path("/c"), verify=True)) & {"--fsync", "--checksum"}, {"--fsync", "--checksum"})
+      self.assertEqual(transfer_command(moving, Path("/r"), Path("/c"), verify=True)[-2:], ["/r/", "backup:/backups"])
 
   @unittest.skipUnless(shutil.which("ssh"), "requires ssh")
   def test_ssh_config_as_ssh_reads_it(self):
@@ -466,7 +736,14 @@ class TestTransfer(unittest.TestCase):
       with patch.dict(os.environ, PATH=f"{base}:{os.environ['PATH']}"):
         batch = {n: g for n, g in snapshot(root).items() if g is not None}
         self.assertEqual(start_transfer(cfg, root, batch, base).wait(timeout=10), 0)
-      self.assertEqual((dst / "00000001--0123456789--0" / "rlog.zst").read_bytes(), b"log")
+        self.assertEqual((dst / "00000001--0123456789--0" / "rlog.zst").read_bytes(), b"log")
+        # the move's two passes get through it as well
+        moving = replace(cfg, move=True)
+        (root / "00000001--0123456789--0" / "qlog.zst").write_bytes(b"small log")
+        batch = {n: g for n, g in snapshot(root).items() if g is not None}
+        self.assertEqual(start_transfer(moving, root, batch, base).wait(timeout=10), 0)
+        self.assertEqual(start_transfer(moving, root, batch, base, verify=True).wait(timeout=10), 0)
+      self.assertEqual((dst / "00000001--0123456789--0" / "qlog.zst").read_bytes(), b"small log")
 
 
 class OnePass:

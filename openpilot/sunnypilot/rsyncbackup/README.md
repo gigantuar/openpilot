@@ -2,8 +2,9 @@
 
 Copies your drives to your own server with rsync over SSH while the device is on a Wi-Fi network you
 choose, typically at home. It copies finished segments and the boot and crash logs from
-`/data/media/0/realdata/`, and never deletes anything on either side: once a file is on the server,
-it stays there when the device later deletes its own copy to make room.
+`/data/media/0/realdata/`, and never deletes anything on the server: once a file is there, it stays
+when the device later deletes its own copy to make room. On the device it deletes nothing either,
+unless you turn on the move (below).
 
 ## Setting it up
 
@@ -21,6 +22,9 @@ it stays there when the device later deletes its own copy to make room.
    known_hosts = "/data/rsyncbackup/known_hosts"   # optional
    port = 22                                       # optional
    exclude = []                                    # optional: names of files not to copy
+   move = false                                    # optional: remove drives from the device once copied
+   move_verify = true                              # optional, with move
+   move_keep_drives = 10                           # optional, with move
    ```
 
 3. Make a key for the device with no passphrase (`ssh-keygen -t ed25519 -N "" -f /data/rsyncbackup/id_ed25519`,
@@ -75,6 +79,37 @@ To copy everything once, excluded files included (at home, with the device plugg
 create `/data/rsyncbackup/copy_all` over SSH and remove it once the status says "up to date". The backup
 removes it itself whenever it starts, so it can't outlive a reboot.
 
+## Moving drives to the server
+
+By default the backup only copies, and the device deletes its oldest drives by itself when its storage
+runs short. With `move = true` the backup removes a drive's files from the device once they are on the
+server, which keeps the device's storage small and each later backup short:
+
+```toml
+move = true
+move_verify = true      # the default
+move_keep_drives = 10   # the default
+```
+
+- **What stays on the device:** the newest drive, always, and `move_keep_drives` more before it
+  (10 unless you set it; 0 keeps only the newest). A drive that is being recorded stays whole. The boot
+  and crash logs are copied as before and never removed.
+- **When a segment is removed:** only after it was copied in a run that ended without an error, and
+  then only after a second pass in which the server reads its copy again and compares it with the
+  device's, file by file. A file that differs is sent again. The segment must still be on the device
+  exactly as it was when that pass began. The second pass reads every file once more on both sides;
+  `move_verify = false` skips it, and a copy that ended without an error is then enough.
+- **With `exclude` set, nothing is removed,** since part of each drive was never copied. The exception
+  is a copy-all (above): while `copy_all` exists everything is copied, and the move then acts as well.
+  The status says "up to date" only when both are done.
+- A segment the server didn't take ("not taken by the server") stays on the device.
+- With move on, the copy also waits for the server to have each file on its disk (rsync's `--fsync`),
+  so the server needs rsync 3.2.4 or later. The key's `rrsync -wo -no-del` limits stay as they are:
+  the device removes its own files and asks the server to delete nothing.
+- **The server then holds the only copy.** Keep snapshots or a second copy of the backup folder, and
+  watch its free space. What has been removed can no longer be uploaded to comma connect or sunnylink,
+  or fetched from the device.
+
 ## What it does
 
 - It copies only over Wi-Fi on the configured network: SSH is bound to the Wi-Fi interface, so it never
@@ -107,6 +142,8 @@ other settings, which are copied into every drive's logs:
 - "waiting for Wi-Fi: MyNetwork"
 - "copying, N left": segments of the arrival still to copy
 - "finishing": waiting for the segment that was recording on arrival to close
+- "checking copies: N segments, …": with move on, the second pass before those segments are removed
+  from the device
 - "up to date"
 - "paused, …" with the reason: Wi-Fi lost, an rsync error (its exit code, listed in `man rsync`, then
   the message that says why, for example a refused host key or an option the server won't allow),
