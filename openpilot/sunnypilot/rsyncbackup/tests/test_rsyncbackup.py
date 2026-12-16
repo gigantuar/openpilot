@@ -210,6 +210,37 @@ class TestBackup(BackupTest):
     self.tick(71, on_network=False)
     self.assertIsNone(self.backup.arrival)
 
+  def test_only_while_the_car_is_off(self):
+    self.assertTrue(self.cfg.offroad_only)
+    self.segment(1)
+    self.backup.tick(self.cfg, True, 1, True)
+    self.start.assert_not_called()
+    self.assertEqual((self.backup.phase, self.backup.status), ("idle", "waiting, the car is on"))
+    self.tick(2)
+    self.assertEqual(self.sent(), {"1"})
+    # the car is started during the copy: it stops, and starts over once the car is off again
+    self.worker.poll.return_value = None
+    with patch("openpilot.sunnypilot.rsyncbackup.rsyncbackupd.stop_transfer") as stop:
+      self.backup.tick(self.cfg, True, 3, True)
+      stop.assert_called_once_with(self.worker)
+    self.assertEqual((self.backup.phase, self.backup.status, self.backup.arrival), ("idle", "waiting, the car is on", None))
+    self.worker.poll.return_value = 0
+    self.tick(4)
+    self.tick(5)
+    self.assertEqual((self.start.call_count, self.backup.status, self.completed_at()), (2, "up to date", 5))
+    # nothing is looked at during a drive, and nothing counts as done
+    self.segment(2)
+    self.backup.tick(self.cfg, True, 40, True)
+    self.assertEqual((self.start.call_count, self.backup.caught_up), (2, False))
+
+  def test_while_the_car_is_on_too_when_set_so(self):
+    self.cfg = replace(self.cfg, offroad_only=False)
+    self.segment(1)
+    self.backup.tick(self.cfg, True, 1, True)
+    self.assertEqual(self.sent(), {"1"})
+    self.backup.tick(self.cfg, True, 2, True)
+    self.assertEqual(self.backup.status, "up to date")
+
   def test_rsync_message_in_the_status(self):
     self.segment(1)
     self.tick(1)
@@ -563,6 +594,10 @@ class TestConfig(unittest.TestCase):
       cfg = load_config(self.folder)
     self.assertEqual((cfg.port, cfg.identity_file), (22, str(self.folder / "id")))
     self.assertEqual((cfg.move, cfg.move_verify, cfg.move_keep_drives), (False, True, 10))
+    self.assertTrue(cfg.offroad_only)
+    self.path.write_text('wifi_network = "MyNetwork"\ndestination = "user@server:/backups"\noffroad_only = false\n')
+    with patch.dict(archive.DEFAULTS, identity_file=str(self.folder / "id"), known_hosts=str(self.folder / "hosts")):
+      self.assertFalse(load_config(self.folder).offroad_only)
 
   def test_mistakes(self):
     key, hosts = self.write_keys()
@@ -573,6 +608,8 @@ class TestConfig(unittest.TestCase):
                  base + 'destination="host::module"',
                  base + 'destination="user@server:/backups"\nport=0',
                  base + 'destination="user@server:/backups"\nextra=1',
+                 base + 'destination="user@server:/backups"\noffroad_only="no"',
+                 base + 'destination="user@server:/backups"\noffroad_only=0',
                  base.replace(str(key), "/missing") + 'destination="user@server:/backups"',
                  "not toml ="):
       self.path.write_text(text)
@@ -802,8 +839,9 @@ class OnePass:
 
 
 class TestProcess(OpenpilotTestCase):
-  def run_once(self, config_dir: Path, wifi: dict, passes: int = 1) -> tuple[list[str], Any]:
+  def run_once(self, config_dir: Path, wifi: dict, passes: int = 1, offroad: bool = True) -> tuple[list[str], Any]:
     """The statuses saved as a param, and the last message published."""
+    Params().put_bool("IsOffroad", offroad, block=True)  # as the manager keeps it
     statuses, sent = [], []
     real_put = Params.put
     def put(params, key, value, *args, **kwargs):
@@ -842,6 +880,22 @@ class TestProcess(OpenpilotTestCase):
     self.assertEqual([call.args[1] for call in save.call_args_list], ["waiting for Wi-Fi: MyNetwork", None])
     self.assertEqual(statuses, ["waiting for Wi-Fi"])  # params are saved in every drive's logs: no network or server names
 
+  def test_waits_while_the_car_is_on(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      folder = Path(tmp) / "rsyncbackup"
+      folder.mkdir()
+      (folder / "id").touch()
+      (folder / "hosts").touch()
+      config = 'wifi_network="MyNetwork"\ndestination="user@server:/backups"\n' + f'identity_file="{folder / "id"}"\nknown_hosts="{folder / "hosts"}"\n'
+      (folder / "config.toml").write_text(config)
+      statuses, _ = self.run_once(folder, {"wpa_state": "COMPLETED", "ssid": "MyNetwork"}, offroad=False)
+      self.assertEqual(statuses, ["waiting, the car is on"])
+      (folder / "config.toml").write_text(config + "offroad_only=false\n")
+      with patch.object(Backup, "tick", autospec=True) as tick:
+        self.run_once(folder, {"wpa_state": "COMPLETED", "ssid": "MyNetwork"}, offroad=False)
+      self.assertEqual(tick.call_args.args[2:], (True, tick.call_args.args[3], True))
+      self.assertFalse(tick.call_args.args[1].offroad_only)
+
   def test_copy_all(self):
     """While copy_all exists, exclude is ignored; the file is removed when the backup starts"""
     with tempfile.TemporaryDirectory() as tmp:
@@ -874,7 +928,7 @@ class TestProcess(OpenpilotTestCase):
       flag = folder / COPY_ALL_NAME
       seen = []  # at each pass: what was left out, and whether the file was there
 
-      def tick(backup, cfg, on_network, now):
+      def tick(backup, cfg, on_network, now, onroad):
         seen.append((cfg.exclude, flag.exists()))
         # up to date with the files left out; a copy of everything takes this backup two looks
         backup.looks = getattr(backup, "looks", 0) + 1

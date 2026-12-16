@@ -6,8 +6,9 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 rsync backup: while the device is on the configured Wi-Fi network, copies finished segments and the
-boot and crash logs to a server over SSH. Never deletes anything on the server, and on the device only with
-move turned on in the settings: then finished drives are removed once their copy is proven. Runs while
+boot and crash logs to a server over SSH; only while the car is off, unless offroad_only is false in
+the settings. Never deletes anything on the server, and on the device only with move turned on in
+the settings: then finished drives are removed once their copy is proven. Runs while
 RsyncBackupEnabled is on; settings live in /data/rsyncbackup/config.toml, never in params. The status
 is kept in two parts for the same reason: RsyncBackupStatus has it in brief, and /data/rsyncbackup/status
 has the full text, which can name the network and the server. While the file copy_all exists in that folder,
@@ -67,7 +68,16 @@ class Backup:
   def _set(self, phase: str, status: str):
     self.phase, self.status = phase, status
 
-  def tick(self, cfg: Config, on_network: bool, now: float):
+  def tick(self, cfg: Config, on_network: bool, now: float, onroad: bool = False):
+    if onroad and cfg.offroad_only:
+      # whatever was in hand starts over once the car is off
+      self.cancel()
+      self.arrival = None
+      self.away_since = None
+      self.caught_up = False
+      self._set("idle", "waiting, the car is on")
+      self.next_scan = 0.
+      return
     if not on_network:
       if self.away_since is None:
         self.away_since = now
@@ -230,7 +240,8 @@ def main():
           wifi = wpa_supplicant_cmd("STATUS")
         except OSError:
           wifi = {}
-        backup.tick(cfg, wifi.get("wpa_state") == "COMPLETED" and wifi.get("ssid") == cfg.wifi_network, now)
+        on_network = wifi.get("wpa_state") == "COMPLETED" and wifi.get("ssid") == cfg.wifi_network
+        backup.tick(cfg, on_network, now, not params.get_bool("IsOffroad"))
 
       status = backup.status if cfg is not None else config_error
       if status != last_status:
