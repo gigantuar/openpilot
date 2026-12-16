@@ -169,6 +169,8 @@ class TestRequests(ServerTestCase):
       for name, value in server.HEADERS.items():
         self.assertEqual(answer.headers[name], value, (answer.status, name))
     assert "default-src 'self'" in server.HEADERS["Content-Security-Policy"]
+    # no page's address goes to another site, and the sign-in form is sent with the page's own origin
+    self.assertEqual(server.HEADERS["Referrer-Policy"], "same-origin")
 
   def test_only_the_pages_own_files_are_served(self):
     self.assertEqual({"index.html", "login.html", "app.js", "theme.js", "style.css", "logo.png"}, self.server.files)
