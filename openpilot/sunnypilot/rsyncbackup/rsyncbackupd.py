@@ -11,9 +11,10 @@ move turned on in the settings: then finished drives are removed once their copy
 RsyncBackupEnabled is on; settings live in /data/rsyncbackup/config.toml, never in params. The status
 is kept in two parts for the same reason: RsyncBackupStatus has it in brief, and /data/rsyncbackup/status
 has the full text, which can name the network and the server. While the file copy_all exists in that folder,
-the exclude setting is ignored and everything is copied; the file is removed whenever the backup starts, so it
-can't outlive a reboot.
+the exclude setting is ignored and everything is copied; the backup removes the file once that is done, and
+whenever it starts, so it can't outlive a reboot.
 """
+import contextlib
 import itertools
 import os
 import shutil
@@ -48,6 +49,8 @@ class Backup:
     self.set_aside_until = 0.
     self.verifying = False  # the run in progress compares the server's copies with the device's
     self.verified: dict[str, Group] = {}
+    self.unverified = 0  # segments still to compare before they are removed
+    self.caught_up = False  # the last look found nothing left to copy, to compare or to remove
     self.next_scan = 0.
     self.away_since: float | None = None
     self.phase = "idle"  # as published: idle, copying, finishing or paused
@@ -113,9 +116,11 @@ class Backup:
     try:
       batch = next(self.batches, None)
       if batch is None:
+        self.caught_up = False
         current = snapshot(self.root, cfg.exclude)
         if not current and self.arrival is None:
           self._set("idle", "up to date")
+          self.caught_up = True
           self.next_scan = now + SCAN_INTERVAL
           return
         if self.arrival is None:
@@ -142,15 +147,18 @@ class Backup:
           # nothing left to copy. The move acts only while nothing is being left out
           batch = self.move(cfg, current) if cfg.move and not cfg.exclude else {}
           if not batch:
+            self.caught_up = self.status == "up to date"
             return
           self.verifying = True
       self.batch = batch
       self.process = start_transfer(cfg, self.root, batch, CONFIG_DIR, verify=self.verifying)
       if self.verifying:
-        self.status = f"checking copies: {len(batch)} segments, before they are removed from the device"
+        self.status = f"checking copies, {self.unverified} left: before they are removed from the device"
       else:
-        self._set("copying", f"copying, {self.remaining} left: segments of the arrival" if self.remaining else "copying")
+        # the server is offered every segment and takes what it doesn't have yet
+        self._set("copying", f"syncing, {self.remaining} left: segments of the arrival" if self.remaining else "syncing")
     except OSError:
+      self.verifying = False
       self.batches = iter(())
       self._set("paused", "paused, rsync or file error: couldn't start rsync or read a file")
       self.next_scan = now + RETRY_INTERVAL
@@ -166,9 +174,10 @@ class Backup:
         continue  # still to be copied as it is now, or not taken by the server
       if proven.get(name) == group:
         shutil.rmtree(self.root / name)
-      elif len(unproven) < BATCH_GROUPS:
+      else:
         unproven[name] = group
-    return unproven
+    self.unverified = len(unproven)
+    return dict(itertools.islice(unproven.items(), BATCH_GROUPS))
 
   def count_segments(self) -> int:
     return sum(name.rpartition("--")[2].isdigit() for name in self.required_pending)
@@ -194,6 +203,7 @@ def main():
   pm = messaging.PubMaster(["rsyncBackupState"])
   params = Params()
   cfg: Config | None = None
+  copy_all = False  # the settings in use were read while the file was there
   config_error = "starting"
   last_status = None
   next_config = 0.
@@ -204,7 +214,8 @@ def main():
         next_config = now + CONFIG_INTERVAL
         try:
           settings, config_error = load_config(CONFIG_DIR), ""
-          if (CONFIG_DIR / COPY_ALL_NAME).exists():
+          copy_all = (CONFIG_DIR / COPY_ALL_NAME).exists()
+          if copy_all:
             settings = replace(settings, exclude=())
         except NotConfigured as e:
           settings, config_error = None, f"not configured: {e}"
@@ -226,6 +237,12 @@ def main():
         save_status(CONFIG_DIR, status)
         params.put("RsyncBackupStatus", status.partition(":")[0], block=True)  # written before the removal on exit, never after
         last_status = status
+      if cfg is not None and copy_all and backup.caught_up:
+        # everything was copied once: the exclude setting applies again
+        with contextlib.suppress(OSError):
+          (CONFIG_DIR / COPY_ALL_NAME).unlink(missing_ok=True)
+        copy_all = False
+        next_config = 0.
       msg = messaging.new_message("rsyncBackupState", valid=cfg is not None)
       state = msg.rsyncBackupState
       if backup.arrival is not None:

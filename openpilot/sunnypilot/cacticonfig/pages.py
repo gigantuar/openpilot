@@ -219,7 +219,8 @@ def _rsyncbackup(ctx: Context, file: ConfigFile) -> Model:
   reasons = unmet([OFFROAD_ONLY], ctx)
   copy_all = {
     "key": "copy_all", "path": COPY_ALL, "widget": "toggle", "title": "Copy everything once",
-    "description": "While this is on, the list of files to leave out is ignored. It turns itself off whenever the backup starts.",
+    "description": "While this is on, the list of files to leave out is ignored. " +
+                   "It turns itself off once everything is copied, and whenever the backup starts.",
     "details": "", "set": True, "available": True, "enabled": not reasons, "reasons": reasons, "notes": [], "confirm": {}, "items": [],
     "value": files.copy_all(file),
   }
