@@ -243,6 +243,11 @@ cache_size_limit = 4e9 if "CI" in os.environ else 2e9
 CacheDir(cache_dir)
 Clean(["."], cache_dir)
 
+# empty objects left by a power cut would fail every build from here on
+from openpilot.common.empty_build_files import remove_empty_build_files
+if removed := remove_empty_build_files(Dir('#').abspath, cache_dir):
+  print(f"removed {removed} empty build files left by an interrupted build")
+
 def prune_cache_dir(target=None, source=None, env=None):
   cache_files = sorted((os.path.join(root, f) for root, _, files in os.walk(cache_dir) for f in files), key=os.path.getmtime)
   cache_size = sum(os.path.getsize(f) for f in cache_files)

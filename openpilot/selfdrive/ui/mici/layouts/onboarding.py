@@ -19,6 +19,7 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationCircleButt
 from openpilot.selfdrive.ui.mici.onroad.driver_state import DriverStateRenderer
 from openpilot.selfdrive.ui.mici.onroad.cabin_camera_dialog import BaseCabinCameraDialog
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.onboarding import SunnylinkConsentPage
+from openpilot.sunnypilot import data_controls
 
 
 class DriverCameraSetupDialog(BaseCabinCameraDialog):
@@ -449,7 +450,8 @@ class OnboardingWindow(Widget):
 
   def _on_sunnylink_accepted(self):
     ui_state.params.put("CompletedSunnylinkConsentVersion", sunnylink_consent_version, block=True)
-    ui_state.params.put_bool("SunnylinkEnabled", True)
+    ui_state.params.put_bool("SunnylinkEnabled", True, block=True)
+    data_controls.follow_telemetry(ui_state.params)
     self._sunnylink_consent_done = True
     if not self._training_done:
       gui_app.push_widget(self._training_guide)
@@ -458,7 +460,8 @@ class OnboardingWindow(Widget):
 
   def _on_sunnylink_declined(self):
     ui_state.params.put("CompletedSunnylinkConsentVersion", sunnylink_consent_declined, block=True)
-    ui_state.params.put_bool("SunnylinkEnabled", False)
+    ui_state.params.put_bool("SunnylinkEnabled", False, block=True)
+    data_controls.follow_telemetry(ui_state.params)
     self._sunnylink_consent_done = True
     if not self._training_done:
       gui_app.push_widget(self._training_guide)
