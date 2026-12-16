@@ -261,7 +261,10 @@ class UIState(UIStateSP):
     CP_bytes = self.params.get("CarParamsPersistent")
     if CP_bytes is not None:
       self.CP = messaging.log_from_bytes(CP_bytes, car.CarParams)
-      if self.CP.alphaLongitudinalAvailable:
+      if self.started and self.received_since_started("carParams"):
+        # a drive keeps the cruise it started with, whatever the switch says since
+        self.has_longitudinal_control = self.sm["carParams"].openpilotLongitudinalControl
+      elif self.CP.alphaLongitudinalAvailable:
         self.has_longitudinal_control = self.params.get_bool("AlphaLongitudinalEnabled")
       else:
         self.has_longitudinal_control = self.CP.openpilotLongitudinalControl

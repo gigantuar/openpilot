@@ -14,6 +14,11 @@ def long_in_use() -> bool:
   return ui_state.started and ui_state.received_since_started("carParams") and ui_state.sm["carParams"].openpilotLongitudinalControl
 
 
+def drive_known() -> bool:
+  """Whether it is known yet which cruise this drive has: at a start, not before the drive's car is"""
+  return not ui_state.started or ui_state.received_since_started("carParams")
+
+
 class AlphaLongConfirmPage(NavScroller):
   def __init__(self, on_confirm: Callable[[], None]):
     super().__init__()
@@ -132,6 +137,7 @@ class DeveloperLayoutMici(NavScroller):
     # Disable toggles that require not engaged
     for item in engaged_blocked_toggles:
       item.set_enabled(lambda: not ui_state.engaged)
+    self._alpha_long_toggle.set_enabled(lambda: not ui_state.engaged and drive_known())
 
     # Set initial state
     if ui_state.params.get_bool("ShowDebugInfo"):
@@ -202,7 +208,7 @@ class DeveloperLayoutMici(NavScroller):
     def do_toggle(_state: bool):
       ui_state.params.put_bool("AlphaLongitudinalEnabled", _state, block=True)
       # a restart would leave the car without a cruise
-      if not long_in_use():
+      if drive_known() and not long_in_use():
         restart_needed_callback()
       self._update_toggles()
 
