@@ -1,7 +1,7 @@
 # rsync backup
 
 Copies your drives to your own server with rsync over SSH while the device is on a Wi-Fi network you
-choose, typically at home. It copies finished segments and the boot and crash logs from
+choose, typically at home, and the car is off. It copies finished segments and the boot and crash logs from
 `/data/media/0/realdata/`, and never deletes anything on the server: once a file is there, it stays
 when the device later deletes its own copy to make room. On the device it deletes nothing either,
 unless you turn on the move (below).
@@ -21,6 +21,7 @@ unless you turn on the move (below).
    identity_file = "/data/rsyncbackup/id_ed25519"  # optional
    known_hosts = "/data/rsyncbackup/known_hosts"   # optional
    port = 22                                       # optional
+   offroad_only = true                             # optional: copy only while the car is off
    exclude = []                                    # optional: names of files not to copy
    move = false                                    # optional: remove drives from the device once copied
    move_verify = true                              # optional, with move
@@ -54,6 +55,21 @@ sends again, so keep snapshots of the backup folder on the server if that matter
 rrsync's `-no-overwrite` to prevent that: the server then skips every file it already has without
 comparing it, so a file that differs is never put right, and with the move on a segment could leave
 the device although the server's copy of it was never checked.
+
+## While the car is on
+
+By default the backup works only while the car is off: nothing is copied, compared or removed during a
+drive. If the car is started during a copy, the copy stops, and starts over once the car is off again.
+That suits a device that stays powered after the car is switched off, or one that is taken indoors.
+
+```toml
+offroad_only = false
+```
+
+With `offroad_only = false` the backup also runs while the car is on, so a drive is copied as soon as
+the car reaches the network, before it is switched off. A device that loses power the moment the car
+is switched off needs this setting, or it is only backed up when it is powered somewhere else on the
+network.
 
 ## Leaving files out
 
@@ -122,14 +138,15 @@ move_keep_drives = 10   # the default
   every running program: rsync and ssh are given the name `backup`, and `/data/rsyncbackup/ssh_config`,
   written from `config.toml` before each copy, says where it leads. The folder on the server is still
   on them.
-- Recording carries on during a copy. rsync runs at low CPU and disk priority, and copies finished
-  segments: a segment still recording is copied once it closes. The exception is an uploader that
+- With `offroad_only = false`, recording carries on during a copy. rsync runs at low CPU and disk
+  priority, and copies finished segments: a segment still recording is copied once it closes. The exception is an uploader that
   starts during a drive, which clears the marks that say a segment is recording: that segment is then
   copied while it grows, and once more when it is complete.
 - **Arrival:** everything on the device when it reached the network, including the segment recording
   at that moment, is copied first. Once all of it is on the server, the onroad view briefly shows
   "Drive backed up through arrival" (below 10 mph and with no driving alert, like the OwnTracks
-  notice). Later segments are copied quietly.
+  notice). Later segments are copied quietly. The onroad view's notices can only show with
+  `offroad_only = false`; otherwise the arrival is whatever is on the device once the car is off.
 - Leaving the network stops the copy. Back within a minute, it carries on with the same arrival;
   later, it starts a new one.
 - An interrupted file is sent again from the start on the next run; half-copied files never appear on
@@ -146,6 +163,7 @@ other settings, which are copied into every drive's logs:
 
 - "not configured: edit …" or "config error: …" with what to fix
 - "waiting for Wi-Fi: MyNetwork"
+- "waiting, the car is on": until the car is switched off, unless `offroad_only = false`
 - "syncing, N left": segments of the arrival still to offer to the server, which takes what it doesn't
   have yet. The count falls quickly while the server already has them
 - "finishing": waiting for the segment that was recording on arrival to close

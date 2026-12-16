@@ -46,6 +46,10 @@ identity_file = "{DEFAULTS['identity_file']}"        # optional: the device's SS
 known_hosts = "{DEFAULTS['known_hosts']}"         # optional: the server's host key
 port = {DEFAULTS['port']}                                             # optional: the server's SSH port
 
+# optional: copy only while the car is off. With false the backup also runs while the car is on, driving included.
+# A device that loses power when the car is switched off needs false, or to be powered somewhere else on the network.
+offroad_only = true
+
 # optional: names of files or folders not to copy, from the drives and the boot and crash logs alike.
 # * and ? are wildcards. Empty: everything is copied. For example:
 #   "fcamera.hevc"   road camera video, about 36 MB a minute of driving
@@ -92,6 +96,7 @@ class Config:
   move: bool = False
   move_verify: bool = True
   move_keep_drives: int = 10
+  offroad_only: bool = True
 
 
 def _write_private(path: Path, text: str):
@@ -155,6 +160,8 @@ def load_config(directory: Path) -> Config:
     raise ValueError("SSH key or known_hosts path: use letters, digits, spaces and . _ - / + , = @ only")
   if not isinstance(cfg.exclude, list | tuple) or not all(isinstance(p, str) and p and "/" not in p and "\0" not in p for p in cfg.exclude):
     raise ValueError('exclude: a list of file or folder names, such as ["*.hevc"], without /')
+  if type(cfg.offroad_only) is not bool:
+    raise ValueError("offroad_only: true or false")
   if type(cfg.move) is not bool or type(cfg.move_verify) is not bool:
     raise ValueError("move and move_verify: true or false")
   if type(cfg.move_keep_drives) is not int or cfg.move_keep_drives < 0:
