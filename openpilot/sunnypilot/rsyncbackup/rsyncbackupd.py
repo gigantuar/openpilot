@@ -6,7 +6,8 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 rsync backup: while the device is on the configured Wi-Fi network, copies finished segments and the
-boot and crash logs to a server over SSH. Never deletes anything on either side. Runs while
+boot and crash logs to a server over SSH. Never deletes anything on the server, and on the device only with
+move turned on in the settings: then finished drives are removed once their copy is proven. Runs while
 RsyncBackupEnabled is on; settings live in /data/rsyncbackup/config.toml, never in params. The status
 is kept in two parts for the same reason: RsyncBackupStatus has it in brief, and /data/rsyncbackup/status
 has the full text, which can name the network and the server. While the file copy_all exists in that folder,
@@ -15,6 +16,7 @@ can't outlive a reboot.
 """
 import itertools
 import os
+import shutil
 import signal
 import threading
 import time
@@ -22,8 +24,8 @@ from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
-from openpilot.sunnypilot.rsyncbackup.archive import CONFIG_DIR, COPY_ALL_NAME, Arrival, Config, NotConfigured, Group, Transfer, ensure_files, load_config, \
-                                                    save_status, snapshot, start_transfer, stop_transfer
+from openpilot.sunnypilot.rsyncbackup.archive import BATCH_GROUPS, CONFIG_DIR, COPY_ALL_NAME, Arrival, Config, NotConfigured, Group, Snapshot, Transfer, \
+                                                    ensure_files, load_config, movable, save_status, snapshot, start_transfer, stop_transfer
 
 SCAN_INTERVAL = 5  # s, until the arrival is backed up
 SCAN_INTERVAL_DONE = 30  # s, afterwards
@@ -44,6 +46,8 @@ class Backup:
     self.set_aside: dict[str, Group] = {}  # groups the server didn't take, as they were then
     self.set_aside_error = ""
     self.set_aside_until = 0.
+    self.verifying = False  # the run in progress compares the server's copies with the device's
+    self.verified: dict[str, Group] = {}
     self.next_scan = 0.
     self.away_since: float | None = None
     self.phase = "idle"  # as published: idle, copying, finishing or paused
@@ -54,6 +58,7 @@ class Backup:
   def cancel(self):
     stop_transfer(self.process)
     self.process = None
+    self.verifying = False
     self.batches = iter(())
 
   def _set(self, phase: str, status: str):
@@ -78,9 +83,10 @@ class Backup:
       if code is None:
         return
       finished, self.process = self.process, None
+      verifying, self.verifying = self.verifying, False
       error = finished.error()  # rsync's message, kept in the full status: the toggle shows the part before the colon
       finished.close()
-      if code == RSYNC_SOME_FILES_FAILED and len(self.batch) > 1:
+      if code == RSYNC_SOME_FILES_FAILED and len(self.batch) > 1 and not verifying:
         # one file the server refuses mustn't hold up the rest: copy this batch's groups one by one to find it
         self.batches = itertools.chain(({name: group} for name, group in self.batch.items()), self.batches)
       elif code == RSYNC_SOME_FILES_FAILED:
@@ -96,6 +102,8 @@ class Backup:
       else:
         assert self.arrival is not None
         self.arrival.record_success(self.batch)
+        if verifying:
+          self.verified.update(self.batch)
         self.required_pending.difference_update(self.batch)
         self.remaining = self.count_segments()
       self.next_scan = 0.  # check the finished pass at once, including the segment recording on arrival
@@ -131,14 +139,36 @@ class Backup:
           else:
             self._set("idle", "up to date")
           self.next_scan = now + (SCAN_INTERVAL_DONE if self.arrival.completed_at else SCAN_INTERVAL)
-          return
+          # nothing left to copy. The move acts only while nothing is being left out
+          batch = self.move(cfg, current) if cfg.move and not cfg.exclude else {}
+          if not batch:
+            return
+          self.verifying = True
       self.batch = batch
-      self.process = start_transfer(cfg, self.root, batch, CONFIG_DIR)
-      self._set("copying", f"copying, {self.remaining} left: segments of the arrival" if self.remaining else "copying")
+      self.process = start_transfer(cfg, self.root, batch, CONFIG_DIR, verify=self.verifying)
+      if self.verifying:
+        self.status = f"checking copies: {len(batch)} segments, before they are removed from the device"
+      else:
+        self._set("copying", f"copying, {self.remaining} left: segments of the arrival" if self.remaining else "copying")
     except OSError:
       self.batches = iter(())
       self._set("paused", "paused, rsync or file error: couldn't start rsync or read a file")
       self.next_scan = now + RETRY_INTERVAL
+
+  def move(self, cfg: Config, current: Snapshot) -> dict[str, Group]:
+    """Removes the segments whose copy is proven, and returns the next ones to verify"""
+    assert self.arrival is not None
+    proven = self.verified if cfg.move_verify else self.arrival.copied
+    unproven: dict[str, Group] = {}
+    for name in movable(current, cfg.move_keep_drives):
+      group = current[name]
+      if group is None or self.arrival.copied.get(name) != group or self.set_aside.get(name) == group:
+        continue  # still to be copied as it is now, or not taken by the server
+      if proven.get(name) == group:
+        shutil.rmtree(self.root / name)
+      elif len(unproven) < BATCH_GROUPS:
+        unproven[name] = group
+    return unproven
 
   def count_segments(self) -> int:
     return sum(name.rpartition("--")[2].isdigit() for name in self.required_pending)

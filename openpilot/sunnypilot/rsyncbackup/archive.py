@@ -60,6 +60,16 @@ port = {DEFAULTS['port']}                                             # optional
 # To copy everything once, excluded files included, while the device is on the network: create the file
 # copy_all next to this one, and remove it afterwards. It is also removed whenever the backup starts.
 exclude = []
+
+# optional: move finished drives to the server. A drive's files are removed from the device once they are on the server.
+# The newest drive always stays on the device, and move_keep_drives more before it; the boot and crash logs always stay.
+# Before anything is removed, the server reads its copy again and compares it with the device's, file by file.
+# With move_verify = false that second pass is skipped: a copy that ended without an error is then enough.
+# While exclude is set nothing is removed, except while the file copy_all exists, when everything is copied.
+# What is removed can no longer be uploaded or fetched from the device. The server needs rsync 3.2.4 or later.
+move = false
+move_verify = true
+move_keep_drives = 10
 """
 BATCH_GROUPS = 32  # groups per rsync run: one SSH connection each
 DESTINATION = re.compile(r"(?:(?P<user>[\w.][\w.-]*)@)?(?P<host>[\w][\w.-]*|\[[0-9a-fA-F:]+\]):(?P<folder>/[^\x00\r\n]*)")
@@ -79,6 +89,9 @@ class Config:
   known_hosts: str
   port: int
   exclude: tuple[str, ...] = ()
+  move: bool = False
+  move_verify: bool = True
+  move_keep_drives: int = 10
 
 
 def _write_private(path: Path, text: str):
@@ -142,6 +155,10 @@ def load_config(directory: Path) -> Config:
     raise ValueError("SSH key or known_hosts path: use letters, digits, spaces and . _ - / + , = @ only")
   if not isinstance(cfg.exclude, list | tuple) or not all(isinstance(p, str) and p and "/" not in p and "\0" not in p for p in cfg.exclude):
     raise ValueError('exclude: a list of file or folder names, such as ["*.hevc"], without /')
+  if type(cfg.move) is not bool or type(cfg.move_verify) is not bool:
+    raise ValueError("move and move_verify: true or false")
+  if type(cfg.move_keep_drives) is not int or cfg.move_keep_drives < 0:
+    raise ValueError("move_keep_drives: 0 or more")
   return replace(cfg, exclude=tuple(cfg.exclude))
 
 
@@ -177,6 +194,20 @@ def snapshot(root: Path, exclude: tuple[str, ...] = ()) -> Snapshot:
     else:
       result[top.name] = tuple(sorted(files))
   return result
+
+
+def drive(name: str) -> str | None:
+  """The drive a segment's folder belongs to. Nothing for anything else in the log folder"""
+  name, _, number = name.rpartition("--")
+  return name if number.isdigit() else None
+
+
+def movable(now: Snapshot, keep_drives: int) -> list[str]:
+  """The segments that may leave the device, oldest first: all but the newest drive, the drives kept before it, and
+  any drive that is being recorded"""
+  drives = sorted({d for d in map(drive, now) if d})
+  staying = set(drives[-(keep_drives + 1):]) | {drive(name) for name, group in now.items() if group is None}
+  return sorted(name for name in now if drive(name) and drive(name) not in staying)
 
 
 class Arrival:
@@ -247,14 +278,17 @@ def destination(cfg: Config) -> str:
   return f"{SSH_HOST}:{match['folder']}"
 
 
-def transfer_command(cfg: Config, root: Path, ssh_config_path: Path) -> list[str]:
+def transfer_command(cfg: Config, root: Path, ssh_config_path: Path, verify: bool = False) -> list[str]:
   ssh = ["ssh", "-F", str(ssh_config_path)]
+  # with move on, a file counts once the server has it on disk. A verifying pass compares the files' contents, where
+  # a copy takes a file of the same size and time for the same, and sends again what differs
+  options = (["--fsync"] if cfg.move else []) + (["--checksum"] if verify else [])
   # only the files listed (--files-from doesn't recurse), so a segment that starts recording meanwhile isn't copied half-written.
   # rrsync, which limits the key on the server, refuses two options, and neither is needed:
   # - --protect-args: file names travel in rsync's own protocol, and rsync 3.2.4 and later escape the destination folder
   #   on the server's command line themselves;
   # - --partial-dir (unless the folder already exists on the server): an interrupted file is sent again from the start.
-  rsync = ["rsync", "-a", "--no-owner", "--no-group", "--from0", "--files-from=-", "--timeout=90",
+  rsync = ["rsync", "-a", "--no-owner", "--no-group", *options, "--from0", "--files-from=-", "--timeout=90",
            "-e", shlex.join(ssh), "--", str(root) + "/", destination(cfg)]
   # idle disk priority, so recording always wins
   return (["ionice", "-c3"] if shutil.which("ionice") else []) + rsync
@@ -288,7 +322,7 @@ class Transfer:
     self._errors.close()
 
 
-def start_transfer(cfg: Config, root: Path, batch: dict[str, Group], directory: Path) -> Transfer:
+def start_transfer(cfg: Config, root: Path, batch: dict[str, Group], directory: Path, verify: bool = False) -> Transfer:
   """directory: where the SSH config file goes, written afresh before each copy"""
   ssh_config_path = directory / SSH_CONFIG_NAME
   _write_private(ssh_config_path, ssh_config(cfg))
@@ -297,7 +331,7 @@ def start_transfer(cfg: Config, root: Path, batch: dict[str, Group], directory: 
       for name, *_ in group:
         manifest.write(os.fsencode(name) + b"\0")
     manifest.seek(0)
-    return Transfer(transfer_command(cfg, root, ssh_config_path), manifest)
+    return Transfer(transfer_command(cfg, root, ssh_config_path, verify), manifest)
 
 
 def stop_transfer(transfer: Transfer | None):
