@@ -19,24 +19,26 @@ import sys
 import threading
 import time
 
-from functools import partial
-from openpilot.system.athena.rpc import boolean, dict_of, dispatcher, list_of, regex
+from functools import cache, partial
+from openpilot.system.athena.rpc import MethodMap, boolean, dict_of, dispatcher, list_of, regex
 from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
+from openpilot.system.athena import athenad
 from openpilot.system.athena.athenad import ws_send, jsonrpc_handler, die_with_parent, fork, get_route_source, \
   recv_queue, UploadQueueCache, upload_queue, backoff, ws_manage, log_handler, start_local_proxy_shim, upload_handler, stat_handler
 from websocket import (ABNF, WebSocket, WebSocketException, WebSocketTimeoutException,
                        create_connection, WebSocketConnectionClosedException)
 
 import openpilot.cereal.messaging as messaging
+from openpilot.sunnypilot import data_controls
 from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL, DEFAULT_BIG_MODEL
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_list_param
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
-from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
+from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import collect_all_keys, generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
 
@@ -57,6 +59,16 @@ params = Params()
 # Parameters that should never be remotely modified
 BLOCKED_PARAMS = {
   "AdbEnabled",
+  "AthenadUploadQueue",  # an entry names any file and where to send it
+  "BootCount",  # the data controls' starting points follow this and RouteCount
+  "CommaConnectEnabled",  # data controls are set on the device only
+  "CommaConnectFromBoot",
+  "CommaConnectFromLog",
+  "CommaConnectFromRoute",
+  "CommaFirehoseEnabled",
+  "CommaFirehoseFromBoot",
+  "CommaFirehoseFromLog",
+  "CommaFirehoseFromRoute",
   "CompletedSunnylinkConsentVersion",
   "CompletedTrainingVersion",
   "GithubUsername",  # Could grant SSH access
@@ -65,11 +77,65 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  "RouteCount",
+  "SunnylinkUploadQueue",
 }
+
+# Parameters sunnylink can neither list nor read, and so can't change either: set on the device only
+HIDDEN_PARAMS = {
+  data_controls.TELEMETRY,  # sunnylink's telemetry, and its starting points
+  data_controls.TELEMETRY_FROM_BOOT,
+  data_controls.TELEMETRY_FROM_LOG,
+  data_controls.TELEMETRY_FROM_ROUTE,
+  "CactiConfigEnabled",  # starts a web server on the device: its switch is on the device's screen only
+}
+BLOCKED_PARAMS |= HIDDEN_PARAMS
+
+# What sunnylink's site reads by name, besides the settings it shows. Not CarParamsPersistent: it holds the car's VIN
+SITE_PARAMS = {
+  "CarList", "CarPlatformBundle",
+  "GitBranch", "GitCommit", "GitCommitDate", "Version",
+  "ModelManager_ActiveBundle", "ModelManager_ActiveBundleChestnut", "ModelManager_ActiveBundleUSBGPU",
+  "ModelManager_ActiveJson", "ModelManager_ClearCache", "ModelManager_DownloadRef", "ModelManager_Favs",
+  "ModelManager_LastSyncTime", "ModelManager_LastSyncTime_Chestnut", "ModelManager_ModelsCache",
+  "ModelManager_ModelsCache_Chestnut",
+  "OSMDownloadProgress", "OsmDbUpdatesCheck", "OsmDownloadedDate", "OsmLocal", "OsmLocationName", "OsmLocationTitle",
+  "OsmStateName", "OsmStateTitle",
+  "OffroadMode",
+}
+
+# All sunnylink can call while its telemetry is off: its settings service
+SETTINGS_METHODS = ("getParamsAllKeys", "getParamsMetadata", "getParams", "saveParams")
+TELEMETRY_FOLLOW_INTERVAL = 1.  # s, while connected, or waiting to connect
+TELEMETRY_FOLLOW_INTERVAL_OFF = 5.  # s, while sunnylink is off
+
+
+@cache
+def settings_keys() -> frozenset[str]:
+  """The settings sunnylink's site shows, and the values it reads by name"""
+  return frozenset(collect_all_keys(generate_schema()) | SITE_PARAMS)
+
+
+def listed_keys() -> list[str]:
+  """What sunnylink may list, read and change: all but the hidden parameters, and while its telemetry is off the
+  settings alone"""
+  params = Params()
+  telemetry = data_controls.telemetry_enabled(params)
+  keys = (k.decode('utf-8') for k in params.all_keys())
+  return [k for k in keys if k not in HIDDEN_PARAMS and (telemetry or k in settings_keys())]
+
+
+def session_methods(telemetry: bool) -> MethodMap:
+  """What sunnylink can call in a session: everything with its telemetry, the settings service alone without"""
+  return dispatcher if telemetry else {name: dispatcher[name] for name in SETTINGS_METHODS}
 
 
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
-  cloudlog.info("sunnylinkd.handle_long_poll started")
+  if not sunnylink_ready(params):  # switched off while this session was connecting
+    return
+  # A session keeps the telemetry it started with: a change ends it, and the next one starts with the other
+  telemetry = data_controls.telemetry_enabled(params)
+  cloudlog.info(f"sunnylinkd.handle_long_poll started, telemetry {telemetry}")
   sm = messaging.SubMaster(['deviceState'])
   end_event = threading.Event()
   comma_prime_cellular_end_event = threading.Event()
@@ -79,21 +145,32 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
               threading.Thread(target=ws_recv, args=(ws, end_event), name='ws_recv'),
               threading.Thread(target=ws_send, args=(ws, end_event), name='ws_send'),
               threading.Thread(target=ws_ping, args=(ws, end_event), name='ws_ping'),
+            ] + ([
               threading.Thread(target=upload_handler, args=(end_event,), name='upload_handler'),
               threading.Thread(target=sunny_log_handler, args=(end_event, comma_prime_cellular_end_event), name='log_handler'),
               threading.Thread(target=stat_handler, args=(end_event, Paths.stats_sp_root(), True), name='stat_handler'),
-            ] + [
-              threading.Thread(target=jsonrpc_handler, args=(end_event, partial(startLocalProxy, end_event), SUNNYLINK_PROXY_URI), name=f'worker_{x}')
+            ] if telemetry else []) + [
+              threading.Thread(target=jsonrpc_handler, args=(end_event, partial(startLocalProxy, end_event), SUNNYLINK_PROXY_URI,
+                                                             session_methods(telemetry)), name=f'worker_{x}')
               for x in range(HANDLER_THREADS)
             ]
 
   for thread in threads:
     thread.daemon = True
     thread.start()
+  next_follow = 0.
   try:
     while not end_event.wait(0.1):
       if not sunnylink_ready(params):
         cloudlog.warning("Exiting sunnylinkd.handle_long_poll as SunnylinkEnabled is False")
+        break
+
+      if time.monotonic() >= next_follow:
+        next_follow = time.monotonic() + TELEMETRY_FOLLOW_INTERVAL
+        data_controls.follow_telemetry(params)
+      if data_controls.telemetry_enabled(params) != telemetry:
+        cloudlog.warning("sunnylinkd.handle_long_poll: telemetry switched, starting a new session")
+        data_controls.follow_telemetry(params)
         break
 
       sm.update(0)
@@ -172,8 +249,7 @@ def toggleLogUpload(enabled: bool):
 
 @dispatcher.add_method
 def getParamsAllKeys() -> list[str]:
-  keys: list[str] = [k.decode('utf-8') for k in Params().all_keys()]
-  return keys
+  return listed_keys()
 
 
 @dispatcher.add_method
@@ -202,7 +278,7 @@ def getParamsMetadata() -> str:
 @dispatcher.add_method(params_keys=list_of(PARAM_KEY), compression=boolean)
 def getParams(params_keys: list[str], compression: bool = False) -> str | dict[str, str]:
   params = Params()
-  available_keys: list[str] = [k.decode('utf-8') for k in Params().all_keys()]
+  available_keys: list[str] = listed_keys()
 
   try:
     zero_values: dict[int, bytes] = {
@@ -243,9 +319,10 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 
 @dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, BASE64), compression=boolean)
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
+  settings = None if data_controls.telemetry_enabled(Params()) else settings_keys()
   for key, value in params_to_update.items():
-    # disallow modifications to blocked parameters
-    if key in BLOCKED_PARAMS:
+    # disallow modifications to blocked parameters, and while telemetry is off to anything but the settings
+    if key in BLOCKED_PARAMS or (settings is not None and key not in settings):
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
       continue
 
@@ -277,6 +354,7 @@ def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local
 def run_session(ws_uri: str, retries: int) -> None:
   # each connection gets a fresh process, as in athenad: killing it on a network change drops all of its sockets and threads at once
   die_with_parent()
+  athenad.APPLY_DATA_CONTROLS = False  # what athena's handlers send to sunnylink follows its telemetry
   start = time.monotonic()
   try:
     cloudlog.event("sunnylinkd.main.connecting_ws", ws_uri=ws_uri, retries=retries)
@@ -288,7 +366,7 @@ def run_session(ws_uri: str, retries: int) -> None:
       timeout=SUNNYLINK_RECONNECT_TIMEOUT_S,
     )
     cloudlog.event("sunnylinkd.main.connected_ws", ws_uri=ws_uri, retries=retries, duration=time.monotonic() - start)
-    UploadQueueCache.initialize(upload_queue)
+    UploadQueueCache.initialize(upload_queue, "SunnylinkUploadQueue")
     handle_long_poll(ws, None)
   except Exception as e:
     if isinstance(e, (ConnectionError, TimeoutError, WebSocketException)):
@@ -312,13 +390,16 @@ def main(exit_event: threading.Event | None = None):
 
   while sunnylink_need_register(params):
     cloudlog.info("Waiting for sunnylink registration to complete")
-    time.sleep(10)
+    wait_following(10., TELEMETRY_FOLLOW_INTERVAL)
+
+  data_controls.follow_telemetry(params)
 
   update_car_list_param()
 
   # this process only supervises, it has no threads so forking is safe
   session = route_source = None
   conn_retries = 0
+  next_follow = 0.
   try:
     while not exit_event.is_set() and sunnylink_ready(params):
       if (new_source := get_route_source()) != route_source:
@@ -326,7 +407,10 @@ def main(exit_event: threading.Event | None = None):
 
       session, started = fork(run_session, SUNNYLINK_ATHENA_HOST, conn_retries), time.monotonic()
       retry_at = math.inf
-      while time.monotonic() < retry_at and get_route_source() == route_source and not exit_event.wait(0.1):
+      while time.monotonic() < retry_at and get_route_source() == route_source and sunnylink_ready(params) and not exit_event.wait(0.1):
+        if time.monotonic() >= next_follow:  # also while a session connects, and while none runs
+          next_follow = time.monotonic() + TELEMETRY_FOLLOW_INTERVAL
+          data_controls.follow_telemetry(params)
         if retry_at == math.inf and not session.is_alive():
           conn_retries = 0 if session.exitcode == 0 and time.monotonic() - started > 10 else conn_retries + 1
           if conn_retries:
@@ -340,7 +424,16 @@ def main(exit_event: threading.Event | None = None):
 
   if not sunnylink_ready(params):
     cloudlog.debug("Reached end of sunnylinkd.main while sunnylink is not ready. Waiting 60s before retrying")
-    time.sleep(60)
+    wait_following(60., TELEMETRY_FOLLOW_INTERVAL_OFF)
+
+
+def wait_following(seconds: float, interval: float) -> None:
+  """Waits, keeping sunnylink's telemetry followed: its starting points move however either switch was changed, and
+  telemetry is off while sunnylink is"""
+  deadline = time.monotonic() + seconds
+  while (left := deadline - time.monotonic()) > 0:
+    data_controls.follow_telemetry(params)
+    time.sleep(min(interval, left))
 
 
 if __name__ == "__main__":

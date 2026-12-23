@@ -11,6 +11,7 @@ from collections.abc import Iterator
 
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
+from openpilot.sunnypilot import data_controls
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.common.utils import get_upload_stream
 from openpilot.common.params import Params
@@ -123,6 +124,9 @@ class Uploader:
 
           if name == "qcamera.ts" and not any(logdir.startswith(r.split('|')[-1]) for r in requested_routes):
             continue
+
+        if not data_controls.file_shared_with_sunnylink(self.params, fn, (self.root,)):
+          continue
 
         yield name, key, fn
 
