@@ -85,6 +85,7 @@ void PandaSafety::setSafetyMode(const std::vector<std::string> &params_string) {
 }
 
 bool PandaSafety::getOffroadMode() {
-  auto offroad_mode = params_.getBool("OffroadMode");
+  // while openpilot stands in for a silenced radar, hardwared asks for a hand-back to the radar before the device goes offroad
+  auto offroad_mode = params_.getBool("OffroadMode") && !params_.getBool("RadarSilenced");
   return offroad_mode;
 }

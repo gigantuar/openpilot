@@ -79,6 +79,7 @@ BLOCKED_PARAMS = {
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
   "RadarHandBackRequested",    # Acts on the car, so it is asked for on the device only, with the car parked
+  "RadarSilenced",             # The car process's own. It says when stopping openpilot needs a hand-back first
   "RouteCount",
   "SunnylinkUploadQueue",
 }
