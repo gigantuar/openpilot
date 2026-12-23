@@ -10,6 +10,7 @@ from openpilot.common.api.base import BaseApi
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
+from openpilot.sunnypilot import data_controls
 
 API_HOST = os.getenv('SUNNYLINK_API_HOST', 'https://stg.api.sunnypilot.ai')
 UNREGISTERED_SUNNYLINK_DONGLE_ID = "UnregisteredDevice"
@@ -146,6 +147,7 @@ class SunnylinkApi(BaseApi):
     # Disable sunnylink if registration was not successful
     if not successful_registration:
       Params().put_bool("SunnylinkEnabled", False, block=True)
+      data_controls.follow_telemetry(Params())
 
     self.spinner = None
     return sunnylink_dongle_id

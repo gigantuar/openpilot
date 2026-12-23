@@ -16,6 +16,9 @@ from openpilot.system.manager.helpers import unblock_stdout, save_bootlog
 from openpilot.system.manager.process import ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
+from openpilot.system.loggerd.uploader import clear_locks
+from openpilot.sunnypilot import data_controls
+from openpilot.sunnypilot.selfdrive.car.radar_hand_back import HandBackFirst
 from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
@@ -59,6 +62,7 @@ def manager_init() -> None:
     default_value = params.get_default_value(k)
     if default_value is not None and params.get(k) is None:
       params.put(k, default_value, block=True)
+  data_controls.settle(params)
 
   # Create folders needed for msgq
   try:
@@ -67,6 +71,10 @@ def manager_init() -> None:
     pass
   except PermissionError:
     print(f"WARNING: failed to make {Paths.shm_path()}")
+
+  # nothing is recording yet, so any lock is left from a power cut that ended the last drive mid-segment
+  if os.path.isdir(Paths.log_root()):
+    clear_locks(Paths.log_root())
 
   # set params
   serial = HARDWARE.get_serial()
@@ -122,6 +130,7 @@ def manager_thread() -> None:
   cloudlog.info({"environ": os.environ})
 
   params = Params()
+  hand_back_first = HandBackFirst(params)
 
   ignore: list[str] = []
   if params.get("DongleId") in (None, UNREGISTERED_DONGLE_ID):
@@ -183,7 +192,7 @@ def manager_thread() -> None:
     # Exit main loop when uninstall/shutdown/reboot is needed
     shutdown = False
     for param in ("DoUninstall", "DoShutdown", "DoReboot"):
-      if params.get_bool(param):
+      if hand_back_first.passes(param):
         shutdown = True
         params.put("LastManagerExitReason", f"{param} {datetime.datetime.now()}", block=True)
         cloudlog.warning(f"Shutting down manager - {param} set")
