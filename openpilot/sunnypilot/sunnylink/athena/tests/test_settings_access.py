@@ -44,9 +44,13 @@ class TestSettingsAccess(OpenpilotTestCase):
 
   def test_a_radar_hand_back_is_asked_for_on_the_device_only(self):
     self.telemetry(True)
-    self.assertLessEqual({"RadarHandBackRequested"}, sunnylinkd.BLOCKED_PARAMS)
-    sunnylinkd.saveParams({"RadarHandBackRequested": encoded(b"1")})
+    self.assertLessEqual({"RadarHandBackRequested", "RadarSilenced"}, sunnylinkd.BLOCKED_PARAMS)
+    sunnylinkd.saveParams({"RadarHandBackRequested": encoded(b"1"), "RadarSilenced": encoded(b"1")})
     self.assertFalse(self.params.get_bool("RadarHandBackRequested"))
+    # nor can it say the radar is back, and so let through what waits for a hand-back
+    self.params.put_bool("RadarSilenced", True, block=True)
+    sunnylinkd.saveParams({"RadarSilenced": encoded(b"0")})
+    self.assertTrue(self.params.get_bool("RadarSilenced"))
 
   def test_upload_queues_are_the_devices_own(self):
     # an entry names any file and where to send it: not even with telemetry on
