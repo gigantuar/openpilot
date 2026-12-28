@@ -99,6 +99,7 @@ _services: dict[str, tuple] = {
 
   # this fork
   "ownTracksCatchup": (False, 4.),
+  "rsyncBackupState": (False, 1.),
 
   # debug
   "uiDebug": (True, 0., 1),
