@@ -1,42 +1,127 @@
-![](https://user-images.githubusercontent.com/47793918/233812617-beab2e71-57b9-479e-8bff-c3931347ca40.png)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigantuar/cactipilot-assets/main/logo/CactiPilot-white.svg">
+    <img src="https://raw.githubusercontent.com/gigantuar/cactipilot-assets/main/logo/CactiPilot-gray.svg" alt="CactiPilot" width="600">
+  </picture>
+</p>
 
-## 🌞 What is sunnypilot?
-[sunnypilot](https://github.com/sunnyhaibin/sunnypilot) is a fork of comma.ai's openpilot, an open source driver assistance system. sunnypilot offers the user a unique driving experience for over 300+ supported car makes and models with modified behaviors of driving assist engagements. sunnypilot complies with comma.ai's safety rules as accurately as possible.
+CactiPilot is my personal fork of [sunnypilot](https://github.com/sunnypilot/sunnypilot). It focuses on the CAN FD Hondas, and I test and tune it on my 2026 Honda Pilot with a comma four. It follows sunnypilot and changes only what those cars need. It also adds a few features of its own, mostly about where your data goes. Anything not described here is sunnypilot.
 
-## 💭 Join our Community Forum
-Join the official sunnypilot community forum to stay up to date with all the latest features and be a part of shaping the future of sunnypilot!
-* https://community.sunnypilot.ai/
+I drive it on one car. You're welcome to use it or take from it, but I haven't tried any of it on another car, or on any device other than the comma four. If your question is about sunnypilot itself, please ask sunnypilot.
 
-## Documentation
-https://docs.sunnypilot.ai/ is your one stop shop for everything from features to installation to FAQ about the sunnypilot
+## Installing
 
-## 🚘 Running on a dedicated device in a car
-First, check out this list of items you'll need to [get started](https://community.sunnypilot.ai/t/getting-started-using-sunnypilot-in-your-supported-car/251).
+On a comma four, enter the custom software URL for the branch you want:
 
-## Installation
-Next, refer to the sunnypilot community forum for [installation instructions](https://community.sunnypilot.ai/t/read-before-installing-sunnypilot/254), as well as a complete list of [Recommended Branch Installations](https://community.sunnypilot.ai/t/recommended-branch-installations/235).
+| Branch | Install URL | What it is |
+| --- | --- | --- |
+| `cp-release` | `installer.comma.ai/gigantuar/cp-release` | Built on sunnypilot's release. It moves only when I make a release, and every release gets a tag, `cp-v<sunnypilot version>-<n>` |
+| `cp-staging` | `installer.comma.ai/gigantuar/cp-staging` | Built on sunnypilot's staging branch. It moves more often and isn't tagged |
 
-## 🎆 Pull Requests
-We welcome both pull requests and issues on GitHub. Bug fixes are encouraged.
+Both have everything described below.
 
-Pull requests should be against the most current `master` branch.
+Don't install `cp-staging-next`. That's where I work, and it gets rebuilt and force-pushed. `master` is sunnypilot's. I haven't changed it and don't use it.
 
-## 📊 User Data
+The fork is a short, linear list of commits on top of sunnypilot, one per feature. Each commit message says what it does and why. The car code is in [gigantuar/opendbc](https://github.com/gigantuar/opendbc).
 
-By default, sunnypilot uploads the driving data to comma servers. You can also access your data through [comma connect](https://connect.comma.ai/).
+## For CAN FD Hondas
 
-sunnypilot is open source software. The user is free to disable data collection if they wish to do so.
+sunnypilot already supports these cars. The changes below sit on top of that, in the car code at [gigantuar/opendbc](https://github.com/gigantuar/opendbc). I worked them out on the 2026 Pilot and that's the only car they've been driven on. Much of this builds on what [mvl-boston](https://github.com/mvl-boston/openpilot) has done for Hondas.
 
-sunnypilot logs the road-facing camera, CAN, GPS, IMU, magnetometer, thermal sensors, crashes, and operating system logs.
-The driver-facing camera and microphone are only logged if you explicitly opt-in in settings.
+### With the car's own cruise
 
-By using this software, you understand that use of this software or its related services will generate certain types of user data, which may be logged and stored at the sole discretion of comma. By accepting this agreement, you grant an irrevocable, perpetual, worldwide right to comma for the use of this data.
+- **The LKAS button belongs to openpilot.** On these cars the camera reads the steering wheel buttons, and pressing LKAS turns on the camera's own lane keeping alongside openpilot's. openpilot now gives the camera its own copy of the buttons with the LKAS press removed, so Honda's lane keeping stays off and the button only switches MADS. The panda lets a copy through only if it matches what the car itself sent, so openpilot can't press a button you aren't pressing. The one exception is LKAS, which it may press to turn the camera's lane keeping back off.
+- **Steering starts from zero.** When the power steering stops accepting commands and then accepts them again, the torque ramps in instead of arriving in one step.
+- **Speed limits from the camera.** The limits the car reads from road signs are passed to sunnypilot's speed limit features as one source.
+- **The dash shows whether lane keeping is on or steering.** The lane lines are dashed when it's switched on, and solid only while a steering command below the limit is being sent.
+
+### openpilot longitudinal control on CAN FD Hondas
+
+**Alpha, and off unless you turn it on.** The switch is offered on every CAN FD Honda and Acura. Nothing changes for the radarless Hondas.
+
+When you turn on "alpha longitudinal" in Developer settings, openpilot controls the gas and brake and the car's adaptive cruise no longer does. On these cars the radar runs the cruise, so openpilot tells the radar to stop transmitting and sends the radar's messages itself. With the switch off, the car's own cruise handles gas and brake and none of this code runs. If you change the switch while driving, it takes effect at the next start.
+
+Read this before you turn it on:
+
+- **The car's own collision mitigation braking is off while the radar is silent.**
+- **openpilot must not stop while it is the cruise and the car is on.** If it does, the brake module stops getting the cruise's messages. The car shows faults and has no cruise until you switch it off and on again. Unplugging the device does this, and so does a crash of openpilot.
+- **Going offroad, restarting, rebooting, powering off and uninstalling hand the cruise back first.** In Park, the request waits about five seconds for the radar to return and then goes ahead. Anywhere else it's dropped, so stop and shift to Park first.
+- **To get back to the car's own cruise with the car running,** shift to Park and turn "alpha longitudinal" off. The switch reads "handing back". The radar returns by itself a few seconds later (about five on the 2026 Pilot), and openpilot restarts on the car's cruise. Don't touch anything until it has. If you turn the switch on again, openpilot takes the cruise over the way it does at any start.
+- **Expect dash warnings for a few seconds at each hand-back.** The cruise and lane-keeping warnings show while the radar comes back. You may see the same two warnings for a few seconds when you start the engine after a drive with longitudinal on, before the device is up.
+
+A few more things it does:
+
+- The dash draws its lane and the cars ahead from openpilot's driving model, because the radar that used to draw them is silent.
+- The gas command is calculated from the acceleration openpilot asks for. Three values in that calculation are learned from how the car responds, and they're kept between drives.
+- A silenced radar stores a fault code for every module it can no longer hear. At the next start those codes are read, written to the log and cleared. Only the radar's codes are cleared. No other module is touched.
+- The panda holds openpilot's gas and brake to the same limits as the other Bosch Hondas. Of the diagnostic requests that could be sent to the radar, it allows only the ones that silence it and keep it silent, and each must match byte for byte.
+
+## Additional features
+
+### CactiConfig
+
+<p align="center">
+  <a href="openpilot/sunnypilot/cacticonfig/README.md">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/gigantuar/cactipilot-assets/main/cacticonfig/status-dark.png">
+      <img src="https://raw.githubusercontent.com/gigantuar/cactipilot-assets/main/cacticonfig/status-light.png" alt="CactiConfig's status page" width="420">
+    </picture>
+  </a>
+</p>
+
+CactiConfig is a web page the device serves itself. Open it in a browser on the same Wi-Fi network, or on the device's hotspot, to see the device's status and logs, change any setting, manage the driving models and offline maps, and use the device's functions, such as restarting and updating. Nothing goes through an outside server, so it works without sunnylink and without comma connect. It only runs while you have it turned on, from Device settings or over SSH, and you sign in with a new token each time. [What it does and who can use it](openpilot/sunnypilot/cacticonfig/README.md).
+
+### OwnTracks MQTT
+
+This reports the car's position to your own MQTT broker in [OwnTracks](https://owntracks.org/) format, so the car shows up in OwnTracks next to your phones. Reports are saved on disk through dead zones and power cuts and sent later, in order. Each report can say what openpilot is doing, and curves where you had to take over because the car ran out of steering get a report of their own. It's off by default. [How to set it up](openpilot/sunnypilot/owntracks/README.md).
+
+### rsync backup of your drives
+
+This copies your drives to your own server with rsync over SSH, while the device is on a Wi-Fi network you choose and the car is off. You pick which files are copied (logs only, or video too), and it can also move finished drives to the server so the device's storage stays small. It never deletes anything on the server, and you can limit the device's key on the server to writing into one folder. [How to set it up](openpilot/sunnypilot/rsyncbackup/README.md).
+
+### Data controls
+
+sunnypilot uploads your drives to comma, and to sunnylink too if sunnylink is on. Three switches on the device decide what leaves it:
+
+| Switch | Where | What it covers |
+| --- | --- | --- |
+| comma connect | Device settings | Drive previews (the small logs and the low-resolution video) and remote access |
+| firehose | Device settings | Full logs and video, the boot, crash and device logs, statistics and live data. It needs comma connect |
+| sunnylink telemetry | sunnylink menu | Everything sunnylink receives except its settings: uploads, device logs, statistics, and the backup and restore of settings |
+
+- **Each switch shares only what is recorded after you last turned it on.** Anything recorded while it was off stays on the device for good, even if you turn the switch on again later.
+- All three are on in a fresh install, the same as sunnypilot. Turning one on takes a slide to confirm. Turning one off takes a tap, and it ends any live video.
+- With telemetry off, sunnylink can still read and change the settings its site shows. It gets nothing else.
+- sunnylink can't change the switches, and they aren't part of a settings backup. You can only set them on the device's screen or in CactiConfig, which is local.
+- No file outside the log folders is ever shared, and error log lines are kept out of the drive previews.
+
+**A build without these switches doesn't know what they held back, and it may upload it.** Before you install sunnypilot or another fork over this one, delete the drives on the device or reset it.
+
+### Other
+
+- **It stays on comma's AGNOS.** sunnypilot has moved its builds to its own operating system image, which is comma's with Bluetooth added and is downloaded from sunnypilot's store. This fork keeps comma's image, from comma's servers.
+- **It recovers from power cuts.** Some devices, mine included, lose power the moment the car is switched off. Segment locks left behind by that are cleared at start-up, so those segments can be uploaded and deleted again. Empty files left by an interrupted build are removed before the next build, so they no longer make it fail at every start.
+- **sunnylink's list of pending uploads is kept separate from comma's.** With one shared list, each service could send what was queued for the other.
+
+The fork's own screens and switches are only in the comma four's interface. The interface for the larger devices is sunnypilot's, unchanged.
+
+## The car code
+
+Everything under "For CAN FD Hondas" is in [gigantuar/opendbc](https://github.com/gigantuar/opendbc), on its `cp-staging` branch. For the details, read [its commit messages](https://github.com/gigantuar/opendbc/commits/cp-staging). They say what is sent to the car and when, and what the panda allows.
+
+Every change to the panda's safety code there has to pass opendbc's own checks: its safety tests, full line and branch coverage, MISRA, and no surviving mutants. The car code's tests run against the safety code, and every frame the car code sends has to pass it.
+
+## sunnypilot
+
+[sunnypilot](https://github.com/sunnypilot/sunnypilot) is a fork of comma's [openpilot](https://github.com/commaai/openpilot), an open source driver assistance system. To learn what it is, which cars it supports and how its features work, see [its documentation](https://docs.sunnypilot.ai/) and [its community forum](https://community.sunnypilot.ai/). This fork isn't sunnypilot's, and sunnypilot doesn't support it.
+
+## Thanks
+
+Thank you to [sunnypilot](https://github.com/sunnypilot/sunnypilot) and [comma](https://github.com/commaai/openpilot). Nearly all of this is their work. Thank you also to [mvl-boston](https://github.com/mvl-boston/openpilot), whose Honda fork showed the way for much of the CAN FD work here, longitudinal control most of all.
 
 ## Licensing
 
-sunnypilot is released under the [MIT License](LICENSE). This repository includes original work as well as significant portions of code derived from [openpilot by comma.ai](https://github.com/commaai/openpilot), which is also released under the MIT license with additional disclaimers.
-
-The original openpilot license notice, including comma.ai’s indemnification and alpha software disclaimer, is reproduced below as required:
+Released under the [MIT License](LICENSE), like sunnypilot and openpilot. openpilot's license notice is reproduced below, as it requires:
 
 > openpilot is released under the MIT license. Some parts of the software are released under other licenses as specified.
 >
@@ -45,30 +130,3 @@ The original openpilot license notice, including comma.ai’s indemnification an
 > **THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
 > YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
 > NO WARRANTY EXPRESSED OR IMPLIED.**
-
-For full license terms, please see the [`LICENSE`](LICENSE) file.
-
-## 💰 Support sunnypilot
-If you find any of the features useful, consider becoming a [sponsor on GitHub](https://github.com/sponsors/sunnyhaibin) to support future feature development and improvements.
-
-
-By becoming a sponsor, you will gain access to exclusive content, early access to new features, and the opportunity to directly influence the project's development.
-
-
-<h3>GitHub Sponsor</h3>
-
-<a href="https://github.com/sponsors/sunnyhaibin">
-  <img src="https://user-images.githubusercontent.com/47793918/244135584-9800acbd-69fd-4b2b-bec9-e5fa2d85c817.png" alt="Become a Sponsor" width="300" style="max-width: 100%; height: auto;">
-</a>
-<br>
-
-<h3>PayPal</h3>
-
-<a href="https://paypal.me/sunnyhaibin0850" target="_blank">
-<img src="https://www.paypalobjects.com/en_US/i/btn/btn_donateCC_LG.gif" alt="PayPal this" title="PayPal - The safer, easier way to pay online!" border="0" />
-</a>
-<br></br>
-
-Your continuous love and support are greatly appreciated! Enjoy 🥰
-
-<span>-</span> Jason, Founder of sunnypilot
