@@ -38,7 +38,7 @@ _services: dict[str, tuple] = {
   "radarTracks": (True, 20.),
   "sendcan": (True, 100., 139, QueueSize.MEDIUM),
   "logMessage": (True, 0., None, QueueSize.BIG),
-  "errorLogMessage": (True, 0., 1, QueueSize.BIG),
+  "errorLogMessage": (True, 0., None, QueueSize.BIG),  # like logMessage, kept out of qlogs
   "extrinsicsCalibration": (True, 4., 4),
   "lateralTorqueParameters": (True, 4., 1),
   "lateralDelay": (True, 4., 1),
