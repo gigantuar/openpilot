@@ -113,6 +113,9 @@ def owntracks(started: bool, params: Params, CP: car.CarParams) -> bool:
 def rsync_backup(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("RsyncBackupEnabled")
 
+def cacticonfig(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return params.get_bool("CactiConfigEnabled")
+
 def or_(*fns):
   return lambda *args: operator.or_(*(fn(*args) for fn in fns))
 
@@ -198,6 +201,9 @@ procs += [
 
   # rsync backup
   PythonProcess("rsyncbackupd", "openpilot.sunnypilot.rsyncbackup.rsyncbackupd", rsync_backup),
+
+  # CactiConfig, while its switch on the device's screen is on
+  PythonProcess("cacticonfigd", "openpilot.sunnypilot.cacticonfig.cacticonfigd", cacticonfig),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
 ]

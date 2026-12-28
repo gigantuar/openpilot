@@ -16,3 +16,4 @@ openpilot/sunnypilot/modeld_v2/models/*.pkl filter=lfs diff=lfs merge=lfs -text
 openpilot/selfdrive/car/tests/test_models_segs.txt filter=lfs diff=lfs merge=lfs -text
 openpilot/common/hardware/comma/updater filter=lfs diff=lfs merge=lfs -text
 openpilot/sunnypilot/selfdrive/assets/images/spinner_cactuar_?.png -filter -diff -merge -text
+openpilot/sunnypilot/cacticonfig/web/*.png -filter -diff -merge -text
