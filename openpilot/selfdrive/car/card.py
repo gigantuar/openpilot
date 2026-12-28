@@ -25,6 +25,7 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 from openpilot.sunnypilot.selfdrive.car.learned_values import LearnedValues
+from openpilot.sunnypilot.selfdrive.car.radar_hand_back import RadarHandBack
 
 REPLAY = "REPLAY" in os.environ
 
@@ -125,6 +126,7 @@ class Car:
       self.RI = RI
 
     self.learned_values = LearnedValues(self.CI, self.params)
+    self.radar_hand_back = RadarHandBack(self.CI, self.params)
 
     self.CP.alternativeExperience = 0
     # mads
@@ -284,6 +286,7 @@ class Car:
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos, model)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
       self.learned_values.update()
+      self.radar_hand_back.update()
 
       self.CC_prev = CC
 
@@ -308,6 +311,7 @@ class Car:
 
       # sunnypilot
       self.v_cruise_helper.read_custom_set_speed_params()
+      self.radar_hand_back.read()
 
       time.sleep(0.1)
 

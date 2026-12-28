@@ -78,6 +78,7 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
+  "RadarHandBackRequested",    # Acts on the car, so it is asked for on the device only, with the car parked
   "RouteCount",
   "SunnylinkUploadQueue",
 }
