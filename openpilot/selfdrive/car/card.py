@@ -24,6 +24,8 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+from openpilot.sunnypilot.selfdrive.car.learned_values import LearnedValues
+from openpilot.sunnypilot.selfdrive.car.radar_hand_back import RadarHandBack
 
 REPLAY = "REPLAY" in os.environ
 
@@ -71,7 +73,7 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
-    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents'] + ['carControlSP', 'longitudinalPlanSP'])
+    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents'] + ['carControlSP', 'longitudinalPlanSP', 'modelV2'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'])
 
     self.can_rcv_cum_timeout_counter = 0
@@ -122,6 +124,9 @@ class Car:
       assert RI is not None
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
+
+    self.learned_values = LearnedValues(self.CI, self.params)
+    self.radar_hand_back = RadarHandBack(self.CI, self.params)
 
     self.CP.alternativeExperience = 0
     # mads
@@ -276,8 +281,12 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
+      # the driving model's output, for cars whose dash is drawn from it
+      model = self.sm['modelV2'] if self.sm.alive['modelV2'] and self.sm.valid['modelV2'] else None
+      self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos, model)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+      self.learned_values.update()
+      self.radar_hand_back.update()
 
       self.CC_prev = CC
 
@@ -302,6 +311,7 @@ class Car:
 
       # sunnypilot
       self.v_cruise_helper.read_custom_set_speed_params()
+      self.radar_hand_back.read()
 
       time.sleep(0.1)
 

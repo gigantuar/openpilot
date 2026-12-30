@@ -516,8 +516,22 @@ struct CustomReserved16 @0xfc6241ed8877b611 {
 struct CustomReserved17 @0xa30662f84033036c {
 }
 
-struct CustomReserved18 @0xc86a3d38d13eb3ef {
+# this fork's structs take the reserved slots from the top down; sunnypilot takes them from the bottom up
+struct RsyncBackupState @0xc86a3d38d13eb3ef {
+  phase @0 :Phase;
+  remainingSegments @1 :UInt32;  # segments of the arrival still to copy
+  completedAt @2 :Float64;  # monotonic seconds when the arrival was backed up, zero until then
+
+  enum Phase {
+    idle @0;
+    copying @1;
+    finishing @2;  # waiting for the segment recording on arrival to close
+    paused @3;
+  }
 }
 
-struct CustomReserved19 @0xa4f1eb3323f5f582 {
+struct OwnTracksCatchup @0xa4f1eb3323f5f582 {
+  remaining @0 :UInt32;  # reports left, nonzero while a backlog is draining
+  completedAt @1 :Float64;  # monotonic seconds when the last backlog finished, zero until then
+  acknowledged @2 :Bool;  # the broker confirms reports (QoS 1 or 2)
 }
